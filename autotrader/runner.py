@@ -442,7 +442,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--hyperliquid",
         action="store_true",
-        help="Fetch live markets/candles directly from Hyperliquid Public API (no MCP needed for market data)",
+        help="(Default) Fetch live markets/candles directly from Hyperliquid Public API; Privyn MCP only handles account & orders",
+    )
+    parser.add_argument(
+        "--privyn-market-data",
+        action="store_true",
+        help="Use Privyn MCP for market data instead of direct Hyperliquid Public API (e.g. for xyz:* stocks)",
     )
     parser.add_argument(
         "--paper-equity",
@@ -478,7 +483,14 @@ def main(argv: list[str] | None = None) -> int:
     dry_run = True if (args.dry_run or not args.live) else False
     if args.mock:
         client: BasePrivynClient = _build_mock_client(dry_run=dry_run)
-    elif args.hyperliquid:
+    elif args.privyn_market_data:
+        client = PrivynHttpMcpClient(
+            dry_run=dry_run,
+            request_delay_sec=config.screener.request_delay_sec,
+        )
+    else:
+        # Default: Hyperliquid Public API for all market data & L2 OBI;
+        # Privyn MCP ONLY for get_account (balance) + open/set_protection/close.
         exec_client = (
             PrivynHttpMcpClient(dry_run=False, request_delay_sec=config.screener.request_delay_sec)
             if not dry_run
@@ -489,11 +501,6 @@ def main(argv: list[str] | None = None) -> int:
             paper_equity_usd=args.paper_equity,
             paper_db_path=Path(config.storage.paper_db_path),
             execution_client=exec_client,
-        )
-    else:
-        client = PrivynHttpMcpClient(
-            dry_run=dry_run,
-            request_delay_sec=config.screener.request_delay_sec,
         )
 
     regime_override = (
