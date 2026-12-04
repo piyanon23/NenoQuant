@@ -841,14 +841,36 @@ def edit_settings_menu(
             )
 
         elif choice == "4":
+            wl_default = ",".join(config.screener.whitelist_coins)
+            wl_raw = Prompt.ask(
+                "Whitelist coins comma-separated (e.g. BTC,ETH,SOL or 'all' for whole market)",
+                default=wl_default if wl_default else "all",
+            ).strip()
+            if not wl_raw or wl_raw.lower() in ("all", "none", "*"):
+                config.screener.whitelist_coins = []
+            else:
+                config.screener.whitelist_coins = [
+                    c.strip().upper() for c in wl_raw.split(",") if c.strip()
+                ]
             config.screener.min_volume_24h_usdm = max(
                 0.5, FloatPrompt.ask("Min 24h Volume ($M)", default=config.screener.min_volume_24h_usdm)
             )
             config.screener.min_screener_score = max(
                 10.0, min(95.0, FloatPrompt.ask("Min Screener Score (0-100)", default=config.screener.min_screener_score))
             )
+            config.rule_min_score = max(
+                10.0, min(95.0, FloatPrompt.ask("Rule-Only Min Score (0-100)", default=config.rule_min_score))
+            )
+            config.enable_plan2_signals = Confirm.ask(
+                "Enable Plan 2 Signals (RS Leader/Laggard, Ensemble HMA, Hull-Keltner, CHOP)?",
+                default=config.enable_plan2_signals,
+            )
+            config.enable_obi_gate = Confirm.ask(
+                "Enable Hyperliquid L2 Orderbook Imbalance (OBI) Gate?",
+                default=config.enable_obi_gate,
+            )
             config.screener.top_candidates_for_llm = max(
-                1, min(5, IntPrompt.ask("Max candidates sent to LLM per cycle", default=config.screener.top_candidates_for_llm))
+                1, min(5, IntPrompt.ask("Max candidates evaluated per cycle", default=config.screener.top_candidates_for_llm))
             )
 
         save_config(config, config_path)
@@ -884,6 +906,57 @@ def edit_env_menu(console: Console, env_path: Path = DEFAULT_ENV_PATH) -> None:
         console.print("[dim]Cancelled (no changes written).[/]")
 
 
+def close_position_menu(console: Console, *, is_th: bool = True) -> None:
+    """Interactive emergency position closer for open Privyn positions."""
+    from autotrader.mcp_client import PrivynHttpMcpClient
+
+    client = PrivynHttpMcpClient(dry_run=False)
+    try:
+        acc = client.get_account()
+    except Exception as exc:
+        console.print(Panel(str(exc), title="[red]Privyn Error[/]", border_style="red"))
+        return
+
+    if not acc.positions:
+        msg = "ไม่มีไม้ที่เปิดอยู่บน Privyn ตอนนี้ครับ" if is_th else "No open positions on Privyn."
+        console.print(Panel(f"[dim]{msg}[/]", title="[yellow]Close Position[/]", border_style="yellow"))
+        return
+
+    opts: list[tuple[str, str]] = []
+    for p in acc.positions:
+        opts.append(
+            (
+                p.coin,
+                f"{p.coin} {p.side.upper()} {p.leverage}x | Size ${p.sizeUsd:.2f} | "
+                f"uPnL ${p.unrealizedPnlUsd:+.2f} ({p.returnOnMarginPct:+.1f}%)",
+            )
+        )
+    if len(acc.positions) > 1:
+        opts.append(("__ALL__", "🛑 ปิดทั้งหมด (CLOSE ALL POSITIONS)" if is_th else "🛑 CLOSE ALL POSITIONS"))
+    opts.append(("__BACK__", "← ยกเลิก / Back"))
+
+    selected = arrow_select(
+        console,
+        "[bold red]🛑 เลือกไม้ที่ต้องการปิดบน Privyn[/]" if is_th else "[bold red]🛑 Close Position on Privyn[/]",
+        opts,
+        border_style="red",
+    )
+    if selected == "__BACK__":
+        return
+
+    targets = [p.coin for p in acc.positions] if selected == "__ALL__" else [selected]
+    if not Confirm.ask(f"[bold red]ยืนยันปิดไม้ {', '.join(targets)} (100%)?[/]", default=False):
+        console.print("[dim]Cancelled.[/]")
+        return
+
+    for coin in targets:
+        try:
+            res = client.close_position(coin=coin, fraction=1.0, reason="Manual close via NenoQuant TUI")
+            console.print(f"[bold green]Closed {coin}:[/] {res}")
+        except Exception as exc:
+            console.print(f"[bold red]Failed to close {coin}:[/] {exc}")
+
+
 # ---------------------------------------------------------------------------
 # Main Interactive Loop
 # ---------------------------------------------------------------------------
@@ -915,14 +988,15 @@ def run_tui(
         privyn_mode_tag = "DRY-RUN" if config.dry_run else "LIVE เงินจริง!"
         menu_options = (
             [
-                ("loop_paper", f"🔁 รันวนอัตโนมัติ Auto-Loop (Hyperliquid Paper $100 — ทุก {config.schedule_interval_minutes}m)"),
-                ("loop_privyn", f"🔁 รันวนอัตโนมัติ Auto-Loop (Privyn MCP [{privyn_mode_tag}] — ทุก {config.schedule_interval_minutes}m)"),
-                ("2", "▶ สแกน 1 รอบ — Hyperliquid สด (Paper $100)"),
-                ("3", f"▶ สแกน 1 รอบ — Privyn MCP [{privyn_mode_tag}]"),
-                ("4", "📊 ดูพอร์ต Paper P/L & ประวัติไม้"),
-                ("8", "🧪 รัน Backtest เทียบ 5 กลยุทธ์ (Hyperliquid 1h / 60 วัน)"),
+                ("loop_privyn", f"🔁 รันวนอัตโนมัติ Auto-Loop (Hyperliquid + Privyn [{privyn_mode_tag}] — ทุก {config.schedule_interval_minutes}m)"),
+                ("loop_paper", f"🔁 รันวนอัตโนมัติ Auto-Loop (Local Paper $100 — ทุก {config.schedule_interval_minutes}m)"),
+                ("2", "▶ สแกน 1 รอบ — Hyperliquid สด (Local Paper $100)"),
+                ("3", f"▶ สแกน 1 รอบ — Hyperliquid + Privyn [{privyn_mode_tag}]"),
+                ("4", "📊 ดูพอร์ต Privyn + Paper P/L & ประวัติไม้"),
+                ("close_pos", "🛑 ปิดไม้ฉุกเฉินบน Privyn (Close Position / Close All)"),
+                ("8", "🧪 รัน Backtest เทียบ 9 กลยุทธ์ (Hyperliquid 1h / 60 วัน)"),
                 ("s", f"⚡ สลับโหมดเร็ว (ตอนนี้: {config.risk.profile.upper()})"),
-                ("5", "⚙ ตั้งค่าระบบละเอียด (config.yaml)"),
+                ("5", "⚙ ตั้งค่าระบบละเอียด (config.yaml — Whitelist / Plan 2 / OBI / Risk)"),
                 ("6", "🔑 ตั้งค่า API Keys & การเชื่อมต่อ (.env)"),
                 ("7", "📨 ส่งข้อความทดสอบเข้า Telegram"),
                 ("1", "🧩 ทดสอบ Mock จำลอง (Offline Demo)"),
@@ -931,14 +1005,15 @@ def run_tui(
             ]
             if is_th
             else [
-                ("loop_paper", f"🔁 Start Auto-Loop (Hyperliquid Paper $100 — every {config.schedule_interval_minutes}m)"),
-                ("loop_privyn", f"🔁 Start Auto-Loop (Privyn MCP [{'DRY-RUN' if config.dry_run else 'LIVE!'}] — every {config.schedule_interval_minutes}m)"),
-                ("2", "▶ Scan 1 Cycle — Hyperliquid Live (Paper $100)"),
-                ("3", f"▶ Scan 1 Cycle — Privyn MCP [{'DRY-RUN' if config.dry_run else 'LIVE!'}]"),
-                ("4", "📊 View Paper P/L & Trade History"),
-                ("8", "🧪 Run 5-Strategy Backtest Arena (1h / 60d)"),
+                ("loop_privyn", f"🔁 Start Auto-Loop (Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}] — every {config.schedule_interval_minutes}m)"),
+                ("loop_paper", f"🔁 Start Auto-Loop (Local Paper $100 — every {config.schedule_interval_minutes}m)"),
+                ("2", "▶ Scan 1 Cycle — Hyperliquid Live (Local Paper $100)"),
+                ("3", f"▶ Scan 1 Cycle — Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}]"),
+                ("4", "📊 View Privyn + Paper P/L & Trade History"),
+                ("close_pos", "🛑 Emergency Close Position / Close All (Privyn)"),
+                ("8", "🧪 Run 9-Strategy Backtest Arena (1h / 60d)"),
                 ("s", f"⚡ Quick Trading Mode (Current: {config.risk.profile.upper()})"),
-                ("5", "⚙ Full Settings (config.yaml)"),
+                ("5", "⚙ Full Settings (config.yaml — Whitelist / Plan 2 / OBI / Risk)"),
                 ("6", "🔑 API Keys & Connections (.env)"),
                 ("7", "📨 Send Test Telegram Alert"),
                 ("1", "🧩 Offline Mock Demo"),
@@ -960,11 +1035,16 @@ def run_tui(
             console.print(f"[dim]{_tr(config, 'goodbye')}[/]")
             return 0
 
+        if choice == "close_pos":
+            console.print()
+            close_position_menu(console, is_th=is_th)
+            Prompt.ask(_tr(config, "press_enter"), default="")
+            continue
+
         if choice in ("loop_paper", "loop_privyn"):
-            interval_sec = max(60, config.schedule_interval_minutes * 60)
             if choice == "loop_privyn" and not config.dry_run:
                 ok_live = Confirm.ask(
-                    "[bold red]WARNING:[/] Start LIVE Auto-Loop with REAL money on Privyn MCP?",
+                    "[bold red]WARNING:[/] Start LIVE Auto-Loop (Hyperliquid Data + Privyn Execution)?",
                     default=False,
                 )
                 if not ok_live:
@@ -976,15 +1056,19 @@ def run_tui(
                     paper_equity_usd=100.0,
                     paper_db_path=Path(config.storage.paper_db_path),
                 )
-                loop_label = "Hyperliquid Paper $100 (DRY-RUN)"
+                loop_label = "Hyperliquid Local Paper $100 (DRY-RUN)"
             else:
                 from autotrader.mcp_client import PrivynHttpMcpClient
 
-                client = PrivynHttpMcpClient(
+                exec_mcp = PrivynHttpMcpClient(
                     dry_run=config.dry_run,
                     request_delay_sec=config.screener.request_delay_sec,
                 )
-                loop_label = f"Privyn MCP ({'DRY-RUN' if config.dry_run else 'LIVE'})"
+                client = HyperliquidDirectClient(
+                    dry_run=config.dry_run,
+                    execution_client=exec_mcp,
+                )
+                loop_label = f"Hyperliquid Data + Privyn Execution ({'DRY-RUN' if config.dry_run else 'LIVE'})"
 
             console.print(
                 Panel(
@@ -1063,11 +1147,17 @@ def run_tui(
         elif choice == "3":
             from autotrader.mcp_client import PrivynHttpMcpClient
 
-            console.print(f"\n[bold cyan]Running 1 cycle against Privyn MCP (dry_run={config.dry_run})...[/]")
+            console.print(
+                f"\n[bold cyan]Running 1 cycle: Hyperliquid Data + Privyn Execution (dry_run={config.dry_run})...[/]"
+            )
             try:
-                client = PrivynHttpMcpClient(
+                exec_mcp = PrivynHttpMcpClient(
                     dry_run=config.dry_run,
                     request_delay_sec=config.screener.request_delay_sec,
+                )
+                client = HyperliquidDirectClient(
+                    dry_run=config.dry_run,
+                    execution_client=exec_mcp,
                 )
                 summary = run_cycle(client, config, store, enable_telegram=True)
                 console.print(Panel(str(summary), title="[green]Cycle Result[/]", border_style="green"))
