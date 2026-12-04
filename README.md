@@ -58,6 +58,15 @@ python3 -m unittest discover -s tests -v
 
 ---
 
+## Documentation & Knowledge Base
+
+- **[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)** — Complete architecture, real-world lessons & post-mortems, Privyn rules, and **New Machine / Cloud Migration Checklist**.
+- **[docs/PLAN2_STRATEGY_RESEARCH.md](docs/PLAN2_STRATEGY_RESEARCH.md)** — Empirical Hyperliquid backtest benchmark across 22 GitHub & quant strategies (`1h 60d` + `15m 30d`).
+- **[AUTO_TRADE_PLAN.md](AUTO_TRADE_PLAN.md)** — Original system design & Antigravity/Codex parallel workflow plan.
+- **[AGENTS.md](AGENTS.md)** — Shared Pydantic contracts and collaboration rules for AI coding agents.
+
+---
+
 ## Disclaimer
 
 For quantitative research and educational use only. Cryptocurrency perpetual futures carry high risk of loss. Always validate with `DRY_RUN` and paper trading before deploying live capital.
