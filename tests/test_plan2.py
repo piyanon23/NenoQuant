@@ -51,8 +51,10 @@ class TestPlan2Signals(unittest.TestCase):
     def test_rs_leaders_and_laggards_ranking(self) -> None:
         markets = make_markets_list()
         leaders, laggards = compute_rs_leaders_laggards(markets, top_k=2, min_volume_usdm=3.0)
+        # HYPE (+11.4%) passes Anti-Chase (<= 12%), while MEME (-27%) is filtered out as overextended
         self.assertIn("HYPE", leaders)
-        self.assertIn("MEME", laggards)
+        self.assertNotIn("MEME", laggards)
+        self.assertIn("BTC", laggards)
         self.assertNotIn("xyz:NVDA", leaders)
 
     def test_score_plan2_emits_rs_leader_and_skips_heavy_chop(self) -> None:

@@ -230,6 +230,10 @@ def _read_key() -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
+def _is_separator(val: str) -> bool:
+    return val.startswith("__SEP__")
+
+
 def _render_arrow_panel(
     title: str,
     options: list[tuple[str, str]],
@@ -239,8 +243,12 @@ def _render_arrow_panel(
     hint: str = "↑/↓ เลื่อน   Enter เลือก   Esc/q กลับ",
 ) -> Panel:
     lines: list[str] = []
-    for idx, (_val, label) in enumerate(options):
-        if idx == selected_idx:
+    for idx, (val, label) in enumerate(options):
+        if _is_separator(val):
+            if lines:
+                lines.append("")
+            lines.append(f"[bold dim]{label}[/]")
+        elif idx == selected_idx:
             lines.append(f"[bold black on cyan] ❯ {label} [/]")
         else:
             lines.append(f"   [white]{label}[/]")
@@ -264,22 +272,23 @@ def arrow_select(
     border_style: str = "cyan",
     hint: str = "↑/↓ Move   Enter Select   Esc/q Back",
 ) -> str:
-    """Interactive ↑/↓ + Enter selector with automatic fallback for non-TTY."""
-    if not options:
+    """Interactive ↑/↓ + Enter selector supporting visual section separators."""
+    selectable = [i for i, (val, _) in enumerate(options) if not _is_separator(val)]
+    if not selectable:
         return ""
-    idx = 0
+    pos = 0
     if default_value is not None:
-        for i, (val, _lbl) in enumerate(options):
-            if val == default_value:
-                idx = i
+        for s_pos, opt_idx in enumerate(selectable):
+            if options[opt_idx][0] == default_value:
+                pos = s_pos
                 break
 
     if not sys.stdin.isatty():
-        choices = [val for val, _ in options]
-        return Prompt.ask(title, choices=choices, default=options[idx][0])
+        choices = [options[i][0] for i in selectable]
+        return Prompt.ask(title, choices=choices, default=options[selectable[pos]][0])
 
     with Live(
-        _render_arrow_panel(title, options, idx, border_style=border_style, hint=hint),
+        _render_arrow_panel(title, options, selectable[pos], border_style=border_style, hint=hint),
         console=console,
         auto_refresh=False,
         transient=False,
@@ -288,23 +297,23 @@ def arrow_select(
             try:
                 key = _read_key()
             except KeyboardInterrupt:
-                return options[-1][0]
+                return options[selectable[-1]][0]
             if key == "UP":
-                idx = (idx - 1) % len(options)
+                pos = (pos - 1) % len(selectable)
                 live.update(
-                    _render_arrow_panel(title, options, idx, border_style=border_style, hint=hint),
+                    _render_arrow_panel(title, options, selectable[pos], border_style=border_style, hint=hint),
                     refresh=True,
                 )
             elif key == "DOWN":
-                idx = (idx + 1) % len(options)
+                pos = (pos + 1) % len(selectable)
                 live.update(
-                    _render_arrow_panel(title, options, idx, border_style=border_style, hint=hint),
+                    _render_arrow_panel(title, options, selectable[pos], border_style=border_style, hint=hint),
                     refresh=True,
                 )
             elif key == "ENTER":
-                return options[idx][0]
+                return options[selectable[pos]][0]
             elif key == "ESC":
-                return options[-1][0]
+                return options[selectable[-1]][0]
 
 
 # ---------------------------------------------------------------------------
@@ -453,16 +462,12 @@ def render_dashboard(
         else f"All (>=$ {config.screener.min_volume_24h_usdm:.0f}M)"
     )
     left_tbl.add_row("Coin Scope", scope_str)
-    left_tbl.add_row("Leverage / Margin", f"{config.risk.max_leverage_cap}x  /  {config.risk.margin_allocation_pct * 100:.0f}%")
-    left_tbl.add_row("Max Pos / Min R:R", f"{config.risk.max_open_positions}  /  1:{config.risk.min_rr_ratio:.1f}")
-    left_tbl.add_row("Min Score / Rule", f"{config.screener.min_screener_score:.0f}  /  {config.rule_min_score:.0f}")
-    left_tbl.add_row("Breakeven Lock", f"+{config.risk.breakeven_trigger_roe_pct:.0f}% ROE")
-    target_str = (
-        f"${config.risk.equity_target_usd:.2f}"
-        if config.risk.equity_target_usd is not None
-        else "Off"
-    )
-    left_tbl.add_row("Equity Target", target_str)
+    left_tbl.add_row("Lev / Margin", f"{config.risk.max_leverage_cap}x / {config.risk.margin_allocation_pct * 100:.0f}%")
+    left_tbl.add_row("Max Pos / R:R", f"{config.risk.max_open_positions} / 1:{config.risk.min_rr_ratio:.1f}")
+    left_tbl.add_row("Score / Rule", f"{config.screener.min_screener_score:.0f} / {config.rule_min_score:.0f}")
+    left_tbl.add_row("BE Lock / CD", f"+{config.risk.breakeven_trigger_roe_pct:.0f}% / {config.risk.per_coin_cooldown_minutes}m")
+    p2_badge = "Plan2+OBI" if (config.enable_plan2_signals and config.enable_obi_gate) else ("Plan2" if config.enable_plan2_signals else "Legacy")
+    left_tbl.add_row("Signals", p2_badge)
 
     # Right Card: Connections, LLM & Stats
     env_status = get_env_status(env_path)
@@ -988,34 +993,40 @@ def run_tui(
         privyn_mode_tag = "DRY-RUN" if config.dry_run else "LIVE เงินจริง!"
         menu_options = (
             [
-                ("loop_privyn", f"🔁 รันวนอัตโนมัติ Auto-Loop (Hyperliquid + Privyn [{privyn_mode_tag}] — ทุก {config.schedule_interval_minutes}m)"),
-                ("loop_paper", f"🔁 รันวนอัตโนมัติ Auto-Loop (Local Paper $100 — ทุก {config.schedule_interval_minutes}m)"),
-                ("2", "▶ สแกน 1 รอบ — Hyperliquid สด (Local Paper $100)"),
-                ("3", f"▶ สแกน 1 รอบ — Hyperliquid + Privyn [{privyn_mode_tag}]"),
+                ("__SEP__1", "── ▶ เทรดอัตโนมัติ (AUTO-TRADE) ──────────────────────"),
+                ("loop_privyn", f"🔁 Auto-Loop: Hyperliquid + Privyn [{privyn_mode_tag}] (ทุก {config.schedule_interval_minutes}m)"),
+                ("loop_paper", f"🔁 Auto-Loop: Local Paper $100 (ทุก {config.schedule_interval_minutes}m)"),
+                ("3", f"▶ สแกน 1 รอบ: Hyperliquid + Privyn [{privyn_mode_tag}]"),
+                ("2", "▶ สแกน 1 รอบ: Local Paper $100"),
+                ("__SEP__2", "── 📊 พอร์ต & ควบคุมไม้ (PORTFOLIO) ───────────────────"),
                 ("4", "📊 ดูพอร์ต Privyn + Paper P/L & ประวัติไม้"),
-                ("close_pos", "🛑 ปิดไม้ฉุกเฉินบน Privyn (Close Position / Close All)"),
-                ("8", "🧪 รัน Backtest เทียบ 9 กลยุทธ์ (Hyperliquid 1h / 60 วัน)"),
+                ("close_pos", "🛑 ปิดไม้ฉุกเฉินบน Privyn (เลือกเหรียญ / ปิดทั้งหมด)"),
+                ("__SEP__3", "── ⚙ ตั้งค่า & เครื่องมือ (SETUP & TOOLS) ──────────────"),
                 ("s", f"⚡ สลับโหมดเร็ว (ตอนนี้: {config.risk.profile.upper()})"),
-                ("5", "⚙ ตั้งค่าระบบละเอียด (config.yaml — Whitelist / Plan 2 / OBI / Risk)"),
-                ("6", "🔑 ตั้งค่า API Keys & การเชื่อมต่อ (.env)"),
-                ("7", "📨 ส่งข้อความทดสอบเข้า Telegram"),
-                ("1", "🧩 ทดสอบ Mock จำลอง (Offline Demo)"),
+                ("5", "⚙ ตั้งค่าระบบละเอียด (Risk / Whitelist / Plan 2 / OBI)"),
+                ("6", "🔑 ตั้งค่า API Keys & Token (.env)"),
+                ("8", "🧪 Backtest Arena (เทียบ 9 กลยุทธ์บน Hyperliquid)"),
+                ("7", "📨 ทดสอบส่ง Telegram"),
+                ("1", "🧩 ทดสอบ Mock จำลอง (Offline)"),
                 ("l", "🌐 เปลี่ยนภาษา / Switch Language (TH → EN)"),
                 ("0", "✖ ออกจากโปรแกรม"),
             ]
             if is_th
             else [
-                ("loop_privyn", f"🔁 Start Auto-Loop (Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}] — every {config.schedule_interval_minutes}m)"),
-                ("loop_paper", f"🔁 Start Auto-Loop (Local Paper $100 — every {config.schedule_interval_minutes}m)"),
-                ("2", "▶ Scan 1 Cycle — Hyperliquid Live (Local Paper $100)"),
-                ("3", f"▶ Scan 1 Cycle — Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}]"),
+                ("__SEP__1", "── ▶ AUTO-TRADE & SCAN ──────────────────────────────"),
+                ("loop_privyn", f"🔁 Auto-Loop: Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}] ({config.schedule_interval_minutes}m)"),
+                ("loop_paper", f"🔁 Auto-Loop: Local Paper $100 ({config.schedule_interval_minutes}m)"),
+                ("3", f"▶ Scan 1 Cycle: Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}]"),
+                ("2", "▶ Scan 1 Cycle: Local Paper $100"),
+                ("__SEP__2", "── 📊 PORTFOLIO & ORDERS ────────────────────────────"),
                 ("4", "📊 View Privyn + Paper P/L & Trade History"),
                 ("close_pos", "🛑 Emergency Close Position / Close All (Privyn)"),
-                ("8", "🧪 Run 9-Strategy Backtest Arena (1h / 60d)"),
+                ("__SEP__3", "── ⚙ SETUP & TOOLS ──────────────────────────────────"),
                 ("s", f"⚡ Quick Trading Mode (Current: {config.risk.profile.upper()})"),
-                ("5", "⚙ Full Settings (config.yaml — Whitelist / Plan 2 / OBI / Risk)"),
-                ("6", "🔑 API Keys & Connections (.env)"),
-                ("7", "📨 Send Test Telegram Alert"),
+                ("5", "⚙ Full Settings (Risk / Whitelist / Plan 2 / OBI)"),
+                ("6", "🔑 API Keys & Tokens (.env)"),
+                ("8", "🧪 Backtest Arena (9 Strategies on Hyperliquid)"),
+                ("7", "📨 Test Telegram Alert"),
                 ("1", "🧩 Offline Mock Demo"),
                 ("l", "🌐 Switch Language / เปลี่ยนภาษา (EN → TH)"),
                 ("0", "✖ Exit"),

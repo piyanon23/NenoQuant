@@ -22,7 +22,12 @@ from autotrader.hyperliquid_client import HyperliquidDirectClient
 from autotrader.llm import build_llm_pair
 from autotrader.mcp_client import BasePrivynClient, MockPrivynClient, PrivynHttpMcpClient
 from autotrader.notifier import format_position_alert, format_trade_alert, send_telegram
-from autotrader.plan2_signals import check_obi_gate, compute_rs_leaders_laggards, score_plan2_signals
+from autotrader.plan2_signals import (
+    check_obi_gate,
+    choppiness_index,
+    compute_rs_leaders_laggards,
+    score_plan2_signals,
+)
 from autotrader.position_manager import evaluate_positions
 from autotrader.regime import get_crypto_regime
 from autotrader.schemas import (
@@ -125,9 +130,14 @@ def run_cycle(
 
     # 2. Phase 1: Manage existing open positions
     if account.positions:
-        _log(f"Phase 1: Evaluating {len(account.positions)} open position(s)...")
+        _log(f"Phase 1 [MANAGE]: Checking {len(account.positions)} open position(s)...")
         pos_markets: dict[str, MarketDetail] = {}
         for pos in account.positions:
+            pnl_tag = _color_signal("BUY / LONG" if pos.unrealizedPnlUsd >= 0 else "SELL / SHORT")
+            _log(
+                f"  [POS] {pos.coin:<5} {pos.side.upper():<5} {pos.leverage}x | "
+                f"uPnL: ${pos.unrealizedPnlUsd:+.2f} ({pos.returnOnMarginPct:+.1f}% ROE)"
+            )
             try:
                 pos_markets[pos.coin] = client.get_market(pos.coin)
             except Exception as exc:
@@ -136,6 +146,7 @@ def run_cycle(
         pos_actions = evaluate_positions(account, pos_markets, config)
         for act in pos_actions:
             if act.action == "hold":
+                _log(f"  [POS] {act.coin:<5} -> {_color_signal('HOLD')} ({act.reason or 'within protection bounds'})")
                 continue
             if actions_taken >= max_actions:
                 _log(f"  Action cap ({max_actions}) reached; deferring {act.action} on {act.coin}")
@@ -220,10 +231,21 @@ def run_cycle(
             except Exception as exc:
                 _log(f"  Skipping {coin}: get_market error ({exc})")
                 continue
-            setup = score_market(detail, account, regime, config, bucket=batch_name)
+            use_legacy = config.enable_legacy_screener or not isinstance(client, HyperliquidDirectClient)
+            setup = score_market(detail, account, regime, config, bucket=batch_name) if use_legacy else None
+            chop_val: float | None = None
             if isinstance(client, HyperliquidDirectClient):
                 raw_1h = client._last_candles_1h.get(coin) or []
                 raw_4h = client._last_candles_4h.get(coin) or []
+                if len(raw_1h) >= 20:
+                    try:
+                        chop_val = choppiness_index(
+                            [float(x["h"]) for x in raw_1h],
+                            [float(x["l"]) for x in raw_1h],
+                            [float(x["c"]) for x in raw_1h],
+                        )[-1]
+                    except Exception:
+                        chop_val = None
                 if config.enable_plan2_signals and raw_1h:
                     try:
                         p2_setup = score_plan2_signals(
@@ -259,13 +281,28 @@ def run_cycle(
                         )
                     except Exception:
                         setup = None
+
+            tf15 = detail.timeframes.get("15m")
+            tf1h = detail.timeframes.get("1h")
+            t15 = tf15.trend if tf15 else "-"
+            t1h = tf1h.trend if tf1h else "-"
+            rsi_str = f"{tf15.rsi14:.0f}" if (tf15 and tf15.rsi14 is not None) else "-"
+            chop_str = f"{chop_val:.1f}" if chop_val is not None else "-"
+
             if setup is not None:
                 candidates.append(setup)
                 side_tag = _color_signal("BUY / LONG" if setup.side == "long" else "SELL / SHORT")
                 _log(
-                    f"  Candidate: {setup.coin} {side_tag} "
-                    f"[{setup.playbook}] score={setup.score:.1f} "
-                    f"lev={setup.suggested_leverage}x SL={setup.suggested_sl_pct:.2f}% TP={setup.suggested_tp_pct:.2f}%"
+                    f"  [SCAN] {setup.coin:<5} ${detail.price:<9.4g} | 15m:{t15:<5} 1h:{t1h:<5} "
+                    f"| RSI:{rsi_str:>2} CHOP:{chop_str:>4} -> SIGNAL {side_tag} "
+                    f"[{setup.playbook}] score={setup.score:.0f} {setup.suggested_leverage}x "
+                    f"SL={setup.suggested_sl_pct:.2f}% TP={setup.suggested_tp_pct:.2f}%"
+                )
+            else:
+                skip_note = "SKIP (chop > 58)" if (chop_val is not None and chop_val > 58.0) else "no setup"
+                _log(
+                    f"  [SCAN] {coin:<5} ${detail.price:<9.4g} | 15m:{t15:<5} 1h:{t1h:<5} "
+                    f"| RSI:{rsi_str:>2} CHOP:{chop_str:>4} -> {skip_note}"
                 )
 
     summary["candidates_scored"] = len(candidates)
@@ -348,13 +385,30 @@ def run_cycle(
                     take_profit_pct=tp_pct,
                     reason=decision.reason,
                 )
+                done_items = exec_resp.get("done") if isinstance(exec_resp, dict) else None
+                done_rejected = (
+                    isinstance(done_items, list)
+                    and len(done_items) > 0
+                    and all(
+                        isinstance(item, dict) and item.get("status") == "rejected"
+                        for item in done_items
+                    )
+                )
                 is_refused = isinstance(exec_resp, dict) and (
                     exec_resp.get("ok") is False
                     or "error" in exec_resp
+                    or done_rejected
                     or ("raw_text" in exec_resp and not exec_resp.get("dry_run"))
                 )
                 if is_refused:
-                    err_msg = str(exec_resp.get("raw_text") or exec_resp.get("error") or exec_resp)
+                    detail_msg = (
+                        done_items[0].get("detail")
+                        if done_rejected and isinstance(done_items, list) and isinstance(done_items[0], dict)
+                        else None
+                    )
+                    err_msg = str(
+                        detail_msg or exec_resp.get("raw_text") or exec_resp.get("error") or exec_resp
+                    )
                     guardrail.approved = False
                     guardrail.violations.append(f"Privyn refused: {err_msg[:180]}")
                     summary["entries_rejected"] += 1

@@ -71,17 +71,27 @@ def compute_rs_leaders_laggards(
     *,
     top_k: int = 3,
     min_volume_usdm: float = 5.0,
+    min_abs_change_pct: float = 1.5,
+    max_abs_change_pct: float = 12.0,
 ) -> tuple[set[str], set[str]]:
-    """Return `(leaders, laggards)` sets ranked by 24h change among liquid crypto markets."""
+    """Return `(leaders, laggards)` ranked by 24h change with Anti-Chase cap (`<= 12%`)."""
     liquid = [
         m for m in markets if m.kind == "crypto" and m.volume24hUsdM >= min_volume_usdm
     ]
     if len(liquid) < 4:
         return set(), set()
-    ranked = sorted(liquid, key=lambda m: m.change24hPct, reverse=True)
-    k = max(1, min(top_k, len(ranked) // 3))
-    leaders = {m.coin for m in ranked[:k] if m.change24hPct > 0}
-    laggards = {m.coin for m in ranked[-k:] if m.change24hPct < 0}
+    fresh_up = sorted(
+        [m for m in liquid if min_abs_change_pct <= m.change24hPct <= max_abs_change_pct],
+        key=lambda m: m.change24hPct,
+        reverse=True,
+    )
+    fresh_dn = sorted(
+        [m for m in liquid if -max_abs_change_pct <= m.change24hPct <= -min_abs_change_pct],
+        key=lambda m: m.change24hPct,
+    )
+    k = max(1, min(top_k, len(liquid) // 3))
+    leaders = {m.coin for m in fresh_up[:k]}
+    laggards = {m.coin for m in fresh_dn[:k]}
     return leaders, laggards
 
 
@@ -180,7 +190,8 @@ def score_plan2_signals(
         tp_mult: float,
         reasons: list[str],
     ) -> None:
-        sl_pct = max(1.0, min(5.5, atr_pct * sl_mult))
+        # Minimum 1.8% SL floor prevents routine 5m/15m stop-hunt wicks
+        sl_pct = max(1.8, min(5.5, atr_pct * sl_mult))
         fitted = _fit_leverage_and_stops(market, account, config, sl_pct, tp_mult)
         if fitted is None:
             return

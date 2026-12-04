@@ -370,6 +370,7 @@ class AutotraderConfig(BaseModel):
     rule_min_score: float = 72.0
     enable_supertrend_ema: bool = True
     enable_plan2_signals: bool = True
+    enable_legacy_screener: bool = False
     enable_obi_gate: bool = True
     obi_block_threshold: float = 0.25
     schedule_interval_minutes: int = 15
