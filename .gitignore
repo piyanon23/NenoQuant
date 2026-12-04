@@ -1,0 +1,13 @@
+.env
+.agents/
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+.pytest_cache/
+data/
+logs/
+reports/
+.crypto_regime_cache/
+claude-trading-skills/
+untitled folder/

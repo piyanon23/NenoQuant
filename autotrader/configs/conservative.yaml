@@ -1,0 +1,36 @@
+# Profile: CONSERVATIVE (เสี่ยงต่ำ — 5 เหรียญหลัก, Max 5x, 20% margin)
+dry_run: true
+language: th
+decision_mode: rule_only
+rule_min_score: 78.0
+enable_supertrend_ema: true
+schedule_interval_minutes: 3
+notify_on_hold: false
+
+llm:
+  provider: codex_cli
+  quick_model: gpt-6.2-sol
+  deep_model: gpt-6.2-sol
+  temperature: 0.2
+  max_debate_rounds: 1
+
+screener:
+  asset_kind: crypto
+  whitelist_coins: [BTC, ETH, SOL, HYPE, XRP]
+  min_volume_24h_usdm: 30.0
+  min_screener_score: 70.0
+  top_candidates_for_llm: 2
+
+risk:
+  profile: conservative
+  max_leverage_cap: 5
+  margin_allocation_pct: 0.20
+  max_open_positions: 2
+  min_confidence: 0.75
+  min_rr_ratio: 2.5
+  breakeven_trigger_roe_pct: 20.0
+
+storage:
+  sqlite_path: data/trades_conservative.db
+  jsonl_path: logs/decisions_conservative.jsonl
+  paper_db_path: data/paper_conservative.db

@@ -1,0 +1,36 @@
+# Profile: AGGRESSIVE (เสี่ยงสูง เน้นกำไรไว — ทั้งตลาด >= $5M, Max 40x, 88% margin)
+dry_run: true
+language: th
+decision_mode: rule_only
+rule_min_score: 70.0
+enable_supertrend_ema: true
+schedule_interval_minutes: 3
+notify_on_hold: false
+
+llm:
+  provider: codex_cli
+  quick_model: gpt-6.2-sol
+  deep_model: gpt-6.2-sol
+  temperature: 0.2
+  max_debate_rounds: 1
+
+screener:
+  asset_kind: crypto
+  whitelist_coins: []
+  min_volume_24h_usdm: 5.0
+  min_screener_score: 60.0
+  top_candidates_for_llm: 2
+
+risk:
+  profile: aggressive
+  max_leverage_cap: 40
+  margin_allocation_pct: 0.88
+  max_open_positions: 1
+  min_confidence: 0.72
+  min_rr_ratio: 2.5
+  breakeven_trigger_roe_pct: 30.0
+
+storage:
+  sqlite_path: data/trades_aggressive.db
+  jsonl_path: logs/decisions_aggressive.jsonl
+  paper_db_path: data/paper_aggressive.db
