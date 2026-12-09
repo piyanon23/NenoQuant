@@ -87,7 +87,10 @@ def fetch_hyperliquid_candles(
         with urllib.request.urlopen(req, timeout=25.0, context=_ssl_context()) as resp:
             chunk = json.loads(resp.read().decode("utf-8"))
         if isinstance(chunk, list) and chunk:
-            all_raw.extend(chunk)
+            all_raw.extend(
+                candle for candle in chunk
+                if int(candle.get("T", int(candle["t"]) + _INTERVAL_MS[interval] - 1)) < now_ms
+            )
         cursor = end_chunk + 1
         if cursor < now_ms:
             time.sleep(0.15)
@@ -454,9 +457,12 @@ class TradeResult:
     side: str
     entry_px: float
     exit_px: float
-    pnl_pct: float  # net % return on notional (after fee + slippage)
+    pnl_pct: float  # net % return on notional (after fee + slippage + funding)
     exit_reason: str
     bars_held: int
+    entry_ts: float = 0.0
+    exit_ts: float = 0.0
+    funding_pct: float = 0.0
 
 
 @dataclass
@@ -726,31 +732,135 @@ def run_strategy_backtest(
     strategy_name: str,
     candles_by_coin: dict[str, list[dict[str, float]]],
     *,
-    round_trip_cost_pct: float = 0.10,
+    round_trip_cost_pct: float = 0.13,
     leverage: float = 1.0,
+    funding_rate_per_hour_pct: float = 0.00125,
+    funding_by_coin: dict[str, list[tuple[int, float]]] | None = None,
+    max_concurrent_positions: int | None = 1,
+    min_eval_ts: float | None = None,
+    strategy_pair: tuple[Callable, Callable] | None = None,
+    warmup_bars: int = 50,
 ) -> BacktestReport:
-    """Simulate a strategy across multiple coins with zero lookahead bias.
+    """Chronological, zero-lookahead portfolio backtest with next-bar execution & funding.
 
-    Signal evaluated at bar `i` close -> enters at bar `i` close (paying half cost),
-    evaluates SL/TP intrabar on subsequent bars `j > i` (worst-case SL-first tie break).
+    Signals evaluated on closed bar `i` execute at the next bar's open (`i + 1`).
+    SL/TP are evaluated intrabar with worst-case SL-first tie-break and gap-open fills.
+    Equity and max drawdown are computed in strict chronological exit order.
     """
-    if strategy_name not in STRATEGIES:
-        raise ValueError(f"Unknown strategy: {strategy_name}")
-    entry_fn, exit_fn = STRATEGIES[strategy_name]
+    if strategy_pair is not None:
+        entry_fn, exit_fn = strategy_pair
+    else:
+        if strategy_name not in STRATEGIES:
+            raise ValueError(f"Unknown strategy: {strategy_name}")
+        entry_fn, exit_fn = STRATEGIES[strategy_name]
 
+    coins = [c for c, rows in candles_by_coin.items() if len(rows) > warmup_bars + 1]
+    ind_by_coin: dict[str, dict[str, list[Any]]] = {}
+    ts_index_by_coin: dict[str, dict[float, int]] = {}
+    all_ts_set: set[float] = set()
+
+    for coin in coins:
+        rows = candles_by_coin[coin]
+        ind_by_coin[coin] = precompute_indicators(rows)
+        idx_map: dict[float, int] = {}
+        for i, bar in enumerate(rows):
+            ts = float(bar["t"])
+            idx_map[ts] = i
+            if i >= warmup_bars:
+                all_ts_set.add(ts)
+        ts_index_by_coin[coin] = idx_map
+
+    timeline = sorted(all_ts_set)
+    open_positions: dict[str, dict[str, Any]] = {}
+    reserved_until: dict[str, float] = {}
+    pending_entries: dict[str, tuple[str, float, float]] = {}
+    pending_exits: set[str] = set()
     trades: list[TradeResult] = []
-    for coin, candles in candles_by_coin.items():
-        if len(candles) < 60:
-            continue
-        ind = precompute_indicators(candles)
-        n = len(candles)
-        pos: dict[str, Any] | None = None
 
-        for i in range(50, n):
-            h = ind["h"][i]
-            l = ind["l"][i]
-            c = ind["c"][i]
+    def _funding_pnl_pct(coin: str, side: str, entry_ts: float, exit_ts: float) -> float:
+        sign = 1.0 if side == "long" else -1.0
+        if funding_by_coin is not None and coin in funding_by_coin:
+            total = 0.0
+            for f_ts, rate in funding_by_coin[coin]:
+                if entry_ts < float(f_ts) <= exit_ts:
+                    total += -sign * float(rate) * 100.0
+            return total
+        held_hours = max(0.0, (exit_ts - entry_ts) / 3_600_000.0)
+        return -sign * funding_rate_per_hour_pct * held_hours
 
+    for ts in timeline:
+        reserved_until = {coin: end for coin, end in reserved_until.items() if end > ts}
+        # 1. Execute pending next-bar exits at current bar open
+        for coin in list(pending_exits):
+            pos = open_positions.get(coin)
+            if pos is None:
+                pending_exits.discard(coin)
+                continue
+            idx = ts_index_by_coin.get(coin, {}).get(ts)
+            if idx is None:
+                # Keep pending exit until this coin's next bar arrives
+                continue
+            o = ind_by_coin[coin]["o"][idx]
+            side = pos["side"]
+            entry_px = pos["entry_px"]
+            raw_pct = ((o - entry_px) / entry_px * 100.0) if side == "long" else ((entry_px - o) / entry_px * 100.0)
+            fund_pct = _funding_pnl_pct(coin, side, pos["entry_ts"], ts)
+            net_pct = (raw_pct + fund_pct - round_trip_cost_pct) * leverage
+            trades.append(
+                TradeResult(
+                    coin=coin,
+                    side=side,
+                    entry_px=entry_px,
+                    exit_px=o,
+                    pnl_pct=round(net_pct, 3),
+                    exit_reason="SIGNAL",
+                    bars_held=idx - pos["entry_idx"],
+                    entry_ts=pos["entry_ts"],
+                    exit_ts=ts,
+                    funding_pct=round(fund_pct, 4),
+                )
+            )
+            del open_positions[coin]
+            pending_exits.discard(coin)
+
+        # 2. Execute pending next-bar entries at current bar open (respecting max_concurrent_positions)
+        for coin in coins:
+            if coin not in pending_entries:
+                continue
+            idx = ts_index_by_coin[coin].get(ts)
+            if idx is None:
+                # Keep pending entry until this coin's next bar arrives
+                continue
+            side_sig, sl_pct, tp_pct = pending_entries.pop(coin)
+            if coin in open_positions or coin in reserved_until:
+                continue
+            if max_concurrent_positions is not None and len(open_positions) + len(reserved_until) >= max_concurrent_positions:
+                continue
+            o = ind_by_coin[coin]["o"][idx]
+            if o <= 0:
+                continue
+            sl_px = o * (1.0 - sl_pct / 100.0) if side_sig == "long" else o * (1.0 + sl_pct / 100.0)
+            tp_px = o * (1.0 + tp_pct / 100.0) if side_sig == "long" else o * (1.0 - tp_pct / 100.0)
+            open_positions[coin] = {
+                "side": side_sig,
+                "entry_px": o,
+                "sl_px": sl_px,
+                "tp_px": tp_px,
+                "entry_idx": idx,
+                "entry_ts": ts,
+            }
+
+        # 3. Check intrabar SL/TP on open positions, then evaluate closed-bar signals for next bar
+        for coin in coins:
+            idx = ts_index_by_coin[coin].get(ts)
+            if idx is None:
+                continue
+            ind = ind_by_coin[coin]
+            o = ind["o"][idx]
+            h = ind["h"][idx]
+            l = ind["l"][idx]
+
+            pos = open_positions.get(coin)
             if pos is not None:
                 side = pos["side"]
                 entry_px = pos["entry_px"]
@@ -759,28 +869,28 @@ def run_strategy_backtest(
                 exit_px: float | None = None
                 reason = ""
 
-                # Conservative worst-case intrabar check: SL checked before TP
+                # Conservative worst-case intrabar check: SL checked before TP, gap-open respected
                 if side == "long":
                     if l <= sl_px:
-                        exit_px, reason = sl_px, "SL"
+                        exit_px, reason = min(sl_px, o), "SL"
                     elif h >= tp_px:
                         exit_px, reason = tp_px, "TP"
                 else:
                     if h >= sl_px:
-                        exit_px, reason = sl_px, "SL"
+                        exit_px, reason = max(sl_px, o), "SL"
                     elif l <= tp_px:
                         exit_px, reason = tp_px, "TP"
 
-                if exit_px is None and exit_fn(ind, i, side):
-                    exit_px, reason = c, "SIGNAL"
-
                 if exit_px is not None:
+                    rows = candles_by_coin[coin]
+                    bar_end = float(rows[idx + 1]["t"]) if idx + 1 < len(rows) else ts + float(rows[idx]["t"] - rows[idx - 1]["t"])
                     raw_pct = (
                         ((exit_px - entry_px) / entry_px * 100.0)
                         if side == "long"
                         else ((entry_px - exit_px) / entry_px * 100.0)
                     )
-                    net_pct = (raw_pct - round_trip_cost_pct) * leverage
+                    fund_pct = _funding_pnl_pct(coin, side, pos["entry_ts"], bar_end)
+                    net_pct = (raw_pct + fund_pct - round_trip_cost_pct) * leverage
                     trades.append(
                         TradeResult(
                             coin=coin,
@@ -789,23 +899,25 @@ def run_strategy_backtest(
                             exit_px=exit_px,
                             pnl_pct=round(net_pct, 3),
                             exit_reason=reason,
-                            bars_held=i - pos["entry_idx"],
+                            bars_held=idx - pos["entry_idx"],
+                            entry_ts=pos["entry_ts"],
+                            exit_ts=bar_end,
+                            funding_pct=round(fund_pct, 4),
                         )
                     )
-                    pos = None
+                    del open_positions[coin]
+                    reserved_until[coin] = bar_end
+                elif exit_fn(ind, idx, side):
+                    pending_exits.add(coin)
                 continue
 
-            side_sig, sl_pct, tp_pct = entry_fn(ind, i)
-            if side_sig in ("long", "short") and c > 0:
-                sl_px = c * (1.0 - sl_pct / 100.0) if side_sig == "long" else c * (1.0 + sl_pct / 100.0)
-                tp_px = c * (1.0 + tp_pct / 100.0) if side_sig == "long" else c * (1.0 - tp_pct / 100.0)
-                pos = {
-                    "side": side_sig,
-                    "entry_px": c,
-                    "sl_px": sl_px,
-                    "tp_px": tp_px,
-                    "entry_idx": i,
-                }
+            if min_eval_ts is not None and ts < min_eval_ts:
+                continue
+            side_sig, sl_pct, tp_pct = entry_fn(ind, idx)
+            if side_sig in ("long", "short"):
+                pending_entries[coin] = (side_sig, sl_pct, tp_pct)
+
+    trades.sort(key=lambda t: (t.exit_ts, t.entry_ts))
 
     # Aggregate statistics
     report = BacktestReport(strategy=strategy_name, trade_log=trades)
@@ -823,7 +935,7 @@ def run_strategy_backtest(
     gross_loss = abs(sum(losses))
     report.profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (99.0 if gross_profit > 0 else 0.0)
 
-    # Equity curve (equal fixed-risk compounding per trade, 1x notional)
+    # Chronological equity curve (1x notional compounding per closed trade)
     equity = 100.0
     peak = 100.0
     max_dd = 0.0

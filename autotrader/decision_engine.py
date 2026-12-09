@@ -30,8 +30,9 @@ def _compute_order_size_usd(
     alloc_margin = account.freeMarginUsd * config.risk.margin_allocation_pct
     if account.agent.maxTradeMarginUsd > 0:
         alloc_margin = min(alloc_margin, account.agent.maxTradeMarginUsd)
-    # Leave a small 5% buffer for fees/margin requirements
-    size_usd = alloc_margin * leverage * 0.95
+    size_usd = alloc_margin * leverage
+    if config.risk.fixed_notional_usd is not None and config.risk.fixed_notional_usd > 0:
+        size_usd = min(size_usd, config.risk.fixed_notional_usd)
     return round(max(0.0, size_usd), 2)
 
 

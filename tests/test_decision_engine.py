@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock
 
-from autotrader.decision_engine import decide_for_candidate
+from autotrader.decision_engine import _compute_order_size_usd, decide_for_candidate
 from autotrader.schemas import CandidateSetup
 from tests.fixtures import make_account, make_config, make_regime, make_squeeze_long_market
 
@@ -25,6 +25,15 @@ def _make_candidate(score: float = 84.0) -> CandidateSetup:
 
 
 class TestDecisionEngine(unittest.TestCase):
+    def test_order_size_uses_the_full_privyn_margin_limit(self) -> None:
+        account = make_account(equity_usd=1000.0, free_margin_usd=1000.0)
+        account.agent.budgetUsd = 1000.0
+        account.agent.maxTradeMarginUsd = 500.0
+        cfg = make_config()
+        cfg.risk.margin_allocation_pct = 0.88
+
+        self.assertEqual(_compute_order_size_usd(account, 50, cfg), 25000.0)
+
     def test_rule_only_opens_when_score_clears_threshold(self) -> None:
         cfg = make_config(decision_mode="rule_only", rule_min_score=75.0)
         decision = decide_for_candidate(

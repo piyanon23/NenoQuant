@@ -63,6 +63,29 @@ class PositionManagerTests(unittest.TestCase):
                 self.account.positions = [make_position(side=side, stop_loss_px=stop)]
                 self.assertEqual(self.evaluate(), [])
 
+    def test_uses_stop_from_privyn_protection_when_scalar_is_missing(self):
+        for side, market_price, stop, target in (("long", 104, 101, 110), ("short", 96, 99, 90)):
+            with self.subTest(side=side):
+                self.market.price = market_price
+                position = make_position(side=side, stop_loss_px=None)
+                position.protection = [{"kind": "take_profit", "price": target}, {"kind": "sl", "price": stop}]
+                self.account.positions = [position]
+                self.assertEqual(self.evaluate(), [])
+
+    def test_ignores_take_profit_and_malformed_stop_values(self):
+        position = make_position(stop_loss_px=None)
+        position.protection = [
+            {"kind": "take_profit", "price": 110}, {"kind": "sl", "price": "nan"}, {"kind": "sl", "price": -1},
+        ]
+        self.account.positions = [position]
+        self.assertEqual(self.evaluate()[0].action, "set_protection")
+
+    def test_preserves_tighter_stop_when_scalar_and_protection_disagree(self):
+        position = make_position(stop_loss_px=99)
+        position.protection = [{"kind": "sl", "price": "101"}]
+        self.account.positions = [position]
+        self.assertEqual(self.evaluate(), [])
+
     def test_stop_distance_is_clamped_to_platform_minimum_and_leverage_maximum(self):
         self.account.positions = [make_position()]
         self.market.price = 100.6

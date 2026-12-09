@@ -30,6 +30,7 @@ from rich.text import Text
 
 from autotrader.hyperliquid_client import HyperliquidDirectClient
 from autotrader.mcp_client import _load_dotenv
+from autotrader.mm_paper import MarketMakerConfig, recent_fills, run_market_maker
 from autotrader.notifier import send_telegram
 from autotrader.paper_broker import PaperPortfolio
 from autotrader.runner import _build_mock_client, run_cycle
@@ -966,6 +967,60 @@ def close_position_menu(console: Console, *, is_th: bool = True) -> None:
 # Main Interactive Loop
 # ---------------------------------------------------------------------------
 
+def market_maker_menu(console: Console, *, is_th: bool) -> None:
+    title = "ทำตลาดจำลอง (Paper Trade)" if is_th else "Market Maker (Paper Trade)"
+    choice = arrow_select(console, title, [
+        ("run", "เริ่มทำตลาดจำลอง" if is_th else "Start paper session"),
+        ("stats", "ดูสถิติการจับคู่ล่าสุด" if is_th else "View recent fill stats"),
+        ("0", "← ย้อนกลับ" if is_th else "← Back"),
+    ])
+    defaults = MarketMakerConfig()
+    if choice == "run":
+        try:
+            config = MarketMakerConfig(
+                coin=Prompt.ask("เหรียญ (เช่น BTC, ETH, SOL)" if is_th else "Coin (e.g. BTC, ETH, SOL)",
+                                default=defaults.coin, console=console),
+                order_usd=FloatPrompt.ask("ขนาดคำสั่ง (USD)" if is_th else "Order size (USD)",
+                                          default=defaults.order_usd, console=console),
+                base_spread_bps=FloatPrompt.ask("ครึ่งสเปรดพื้นฐาน (bps)" if is_th else "Base half-spread (bps)",
+                                                default=defaults.base_spread_bps, console=console),
+                max_inventory_usd=FloatPrompt.ask("เพดานสถานะสุทธิ (USD)" if is_th else "Max inventory (USD)",
+                                                  default=defaults.max_inventory_usd, console=console),
+                interval_sec=FloatPrompt.ask("ช่วงดึงข้อมูล (วินาที)" if is_th else "Poll interval (seconds)",
+                                             default=defaults.interval_sec, console=console),
+            )
+            run_market_maker(config, output=console.file)
+        except KeyboardInterrupt:
+            return
+        except (ValueError, OSError) as exc:
+            console.print(Text(str(exc), style="red"))
+    elif choice == "stats":
+        try:
+            rows = recent_fills(defaults.csv_path)
+            if rows:
+                table = Table(title="การจับคู่จำลองล่าสุด" if is_th else "Recent market maker fills")
+                labels = ("เวลา (UTC)", "เหรียญ", "ฝั่ง", "ราคา", "ค่าธรรมเนียม", "สถานะ (USD)", "P/L สุทธิ", "Max DD") if is_th else (
+                    "Time (UTC)", "Coin", "Side", "Price", "Fee (USD)", "Inv (USD)", "Net P/L", "Max DD",
+                )
+                for label in labels:
+                    table.add_column(label)
+                for row in rows:
+                    table.add_row(
+                        Text(row["timestamp"][:19].replace("T", " ")), Text(row["coin"]), Text(row["side"]),
+                        f'{float(row["price"]):.8g}', f'{float(row["fee_usd"]):.4f}',
+                        f'{float(row["inventory_usd_after"]):+.2f}', f'{float(row["total_pnl_usd"]):+.4f}',
+                        f'{float(row["max_drawdown_pct"]):.3f}%',
+                    )
+                console.print(table)
+            else:
+                console.print("ยังไม่มีประวัติการจับคู่จำลอง" if is_th else "No market maker fills logged yet.")
+        except (ValueError, OSError, TypeError) as exc:
+            console.print(Text(str(exc), style="red"))
+    else:
+        return
+    Prompt.ask("กด Enter เพื่อกลับ" if is_th else "Press Enter to return", default="", console=console)
+
+
 def run_tui(
     config_path: Path = DEFAULT_CONFIG_PATH,
     env_path: Path = DEFAULT_ENV_PATH,
@@ -998,6 +1053,7 @@ def run_tui(
                 ("loop_paper", f"🔁 Auto-Loop: Local Paper $100 (ทุก {config.schedule_interval_minutes}m)"),
                 ("3", f"▶ สแกน 1 รอบ: Hyperliquid + Privyn [{privyn_mode_tag}]"),
                 ("2", "▶ สแกน 1 รอบ: Local Paper $100"),
+                ("mm_paper", "▶ ทำตลาดจำลอง (Market Maker — Paper Trade)"),
                 ("__SEP__2", "── 📊 พอร์ต & ควบคุมไม้ (PORTFOLIO) ───────────────────"),
                 ("4", "📊 ดูพอร์ต Privyn + Paper P/L & ประวัติไม้"),
                 ("close_pos", "🛑 ปิดไม้ฉุกเฉินบน Privyn (เลือกเหรียญ / ปิดทั้งหมด)"),
@@ -1018,6 +1074,7 @@ def run_tui(
                 ("loop_paper", f"🔁 Auto-Loop: Local Paper $100 ({config.schedule_interval_minutes}m)"),
                 ("3", f"▶ Scan 1 Cycle: Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}]"),
                 ("2", "▶ Scan 1 Cycle: Local Paper $100"),
+                ("mm_paper", "▶ Market Maker (Paper Trade)"),
                 ("__SEP__2", "── 📊 PORTFOLIO & ORDERS ────────────────────────────"),
                 ("4", "📊 View Privyn + Paper P/L & Trade History"),
                 ("close_pos", "🛑 Emergency Close Position / Close All (Privyn)"),
@@ -1045,6 +1102,10 @@ def run_tui(
         if choice == "0":
             console.print(f"[dim]{_tr(config, 'goodbye')}[/]")
             return 0
+
+        if choice == "mm_paper":
+            market_maker_menu(console, is_th=is_th)
+            continue
 
         if choice == "close_pos":
             console.print()

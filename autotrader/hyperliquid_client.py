@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from autotrader.mcp_client import BasePrivynClient, _ssl_context
@@ -289,6 +290,13 @@ class HyperliquidDirectClient(BasePrivynClient):
         self._meta_cache: dict[str, dict[str, Any]] = {}
         self._meta_cache_ts: float = 0.0
         self.cache_ttl_sec: float = 120.0
+        self.cache_dir: Path = LIVE_CACHE_DIR
+        self.max_meta_age_sec: float = 30.0
+        self.flat_account_cache_ttl_sec: float = 900.0
+        self._account_cache: AccountState | None = None
+        self._account_cache_ts: float = 0.0
+        self.last_account_from_cache: bool = False
+        self._last_candle_age_sec: float = 0.0
 
     def _post_info(self, payload: dict[str, Any], *, max_retries: int = 3) -> Any:
         body = json.dumps(payload).encode("utf-8")
@@ -313,7 +321,7 @@ class HyperliquidDirectClient(BasePrivynClient):
         raise RuntimeError(f"Hyperliquid API HTTP 429 after {max_retries} retries: {last_exc}")
 
     def _refresh_meta(self, force: bool = False) -> dict[str, dict[str, Any]]:
-        if not force and self._meta_cache and (time.monotonic() - self._meta_cache_ts) < 30.0:
+        if not force and self._meta_cache and (time.monotonic() - self._meta_cache_ts) < self.max_meta_age_sec:
             return self._meta_cache
         raw = self._post_info({"type": "metaAndAssetCtxs"})
         if not isinstance(raw, list) or len(raw) < 2:
@@ -347,21 +355,60 @@ class HyperliquidDirectClient(BasePrivynClient):
         self._meta_cache_ts = time.monotonic()
         return by_coin
 
-    def _fetch_candles(self, coin: str, interval: str, bars: int = 80) -> list[dict[str, Any]]:
-        # Shared cross-process disk cache (prevents HTTP 429 when running 3 tabs together)
-        cache_file = LIVE_CACHE_DIR / f"{coin}_{interval}_{bars}.json"
-        if self.cache_ttl_sec > 0 and cache_file.exists():
+    def _effective_cache_ttl(self, interval: str) -> float:
+        if self.cache_ttl_sec <= 0:
+            return 0.0
+        caps = {"1m": 15.0, "5m": 30.0, "15m": 60.0, "1h": 120.0, "4h": 180.0}
+        return min(self.cache_ttl_sec, caps.get(interval, self.cache_ttl_sec))
+
+    @staticmethod
+    def _filter_closed_candles(candles: list[dict[str, Any]], now_ms: int, interval: str) -> list[dict[str, Any]]:
+        interval_ms = _INTERVAL_MS.get(interval, 300_000)
+        closed = [
+            c for c in candles
+            if ("T" in c and int(c["T"]) < now_ms)
+            or ("T" not in c and "t" in c and int(c["t"]) + interval_ms - 1 < now_ms)
+        ]
+        if closed and "T" in closed[-1]:
+            last_close_ms = int(closed[-1]["T"])
+            if last_close_ms > 1_000_000_000_000:
+                max_lag_ms = 2 * _INTERVAL_MS.get(interval, 300_000) + 60_000
+                if now_ms - last_close_ms > max_lag_ms:
+                    raise RuntimeError(f"Stale {interval} candle feed (lag {(now_ms - last_close_ms) / 1000:.0f}s)")
+        return closed
+
+    def _atomic_write_json(self, path: Path, payload: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
             try:
-                age = time.time() - cache_file.stat().st_mtime
-                if age < self.cache_ttl_sec:
+                json.dump(payload, tmp)
+                tmp.flush()
+                tmp.close()
+                tmp_path.replace(path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+    def _fetch_candles(self, coin: str, interval: str, bars: int = 80) -> list[dict[str, Any]]:
+        # Bounded, atomic cross-process disk cache (prevents HTTP 429 and partial reads)
+        now_ms = int(time.time() * 1000)
+        ttl = self._effective_cache_ttl(interval)
+        cache_file = self.cache_dir / f"{coin}_{interval}_{bars}.json"
+        if ttl > 0 and cache_file.exists():
+            try:
+                age = max(0.0, time.time() - cache_file.stat().st_mtime)
+                if age < ttl:
                     cached = json.loads(cache_file.read_text(encoding="utf-8"))
                     if isinstance(cached, list) and cached:
-                        return cached
+                        closed = self._filter_closed_candles(cached, now_ms, interval)
+                        if closed:
+                            self._last_candle_age_sec = max(self._last_candle_age_sec, age)
+                            return closed
             except Exception:
+                # Stale or unreadable disk cache falls through to live API refresh
                 pass
 
-        now_ms = int(time.time() * 1000)
-        start_ms = now_ms - bars * _INTERVAL_MS[interval]
+        start_ms = now_ms - (bars + 1) * _INTERVAL_MS[interval]
         raw = self._post_info(
             {
                 "type": "candleSnapshot",
@@ -374,23 +421,42 @@ class HyperliquidDirectClient(BasePrivynClient):
             }
         )
         candles = raw if isinstance(raw, list) else []
-        if self.cache_ttl_sec > 0 and candles:
+        closed = self._filter_closed_candles(candles, now_ms, interval)
+        if ttl > 0 and closed:
             try:
-                LIVE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps(candles), encoding="utf-8")
+                self._atomic_write_json(cache_file, closed)
             except Exception:
                 pass
-        return candles
+        return closed
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if self.execution_client is not None:
             return self.execution_client._call_tool(name, arguments)
         return {"dry_run": True, "tool": name, "arguments": arguments}
 
-    def get_account(self) -> AccountState:
+    def invalidate_account_cache(self) -> None:
+        self._account_cache = None
+        self._account_cache_ts = 0.0
+        self.last_account_from_cache = False
+
+    def get_account(self, *, force_refresh: bool = False) -> AccountState:
         if self.execution_client is not None:
-            return self.execution_client.get_account()
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._account_cache is not None
+                and len(self._account_cache.positions) == 0
+                and (now - self._account_cache_ts) < self.flat_account_cache_ttl_sec
+            ):
+                self.last_account_from_cache = True
+                return self._account_cache
+            acc = self.execution_client.get_account()
+            self._account_cache = acc
+            self._account_cache_ts = time.monotonic()
+            self.last_account_from_cache = False
+            return acc
         assert self.paper is not None
+        self.last_account_from_cache = False
         prices: dict[str, float] = {}
         try:
             by_coin = self._refresh_meta()
@@ -413,6 +479,7 @@ class HyperliquidDirectClient(BasePrivynClient):
         retry_on_margin: bool = True,
     ) -> dict[str, Any]:
         if self.execution_client is not None:
+            self.invalidate_account_cache()
             return self.execution_client.open_position(
                 coin=coin,
                 side=side,
@@ -446,6 +513,7 @@ class HyperliquidDirectClient(BasePrivynClient):
         reason: str = "",
     ) -> dict[str, Any]:
         if self.execution_client is not None:
+            self.invalidate_account_cache()
             return self.execution_client.set_protection(
                 coin=coin,
                 stop_loss_pct=stop_loss_pct,
@@ -471,6 +539,7 @@ class HyperliquidDirectClient(BasePrivynClient):
         reason: str = "",
     ) -> dict[str, Any]:
         if self.execution_client is not None:
+            self.invalidate_account_cache()
             return self.execution_client.close_position(
                 coin=coin,
                 fraction=fraction,
@@ -512,16 +581,22 @@ class HyperliquidDirectClient(BasePrivynClient):
         if not meta:
             raise KeyError(f"Coin '{coin}' not found on Hyperliquid.")
 
+        self._last_candle_age_sec = 0.0
         candles_5m = self._fetch_candles(coin, "5m", bars=70)
         candles_15m = self._fetch_candles(coin, "15m", bars=70)
         candles_1h = self._fetch_candles(coin, "1h", bars=210)
         candles_4h = self._fetch_candles(coin, "4h", bars=70)
+        if not candles_5m or not candles_15m or not candles_1h or not candles_4h:
+            raise RuntimeError(f"Empty candle data for {coin}")
         self._last_candles_1h[coin] = candles_1h
         self._last_candles_4h[coin] = candles_4h
 
+        # Prefer live perpetual mark price; fall back to latest closed 5m candle only if missing
         price = meta["price"]
-        if candles_5m:
+        if price <= 0 and candles_5m:
             price = float(candles_5m[-1]["c"])
+        meta_age = max(0.0, time.monotonic() - self._meta_cache_ts) if self._meta_cache_ts > 0 else 0.0
+        data_age_sec = round(max(meta_age, self._last_candle_age_sec), 2)
 
         # 24h VWAP & 24h range from last 24 hourly candles
         last_24h = candles_1h[-24:] if candles_1h else []
@@ -552,7 +627,7 @@ class HyperliquidDirectClient(BasePrivynClient):
             coin=coin,
             kind="crypto",
             price=price,
-            dataAgeSec=2.0,
+            dataAgeSec=data_age_sec,
             timeframes={
                 "5m": _compute_tf_indicators(candles_5m),
                 "15m": _compute_tf_indicators(candles_15m),

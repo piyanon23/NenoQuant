@@ -49,6 +49,29 @@ def _reversal_reason(position: Position, market: MarketDetail) -> str | None:
     return None
 
 
+def _current_stop_price(position: Position) -> float | None:
+    prices = []
+    if position.stopLossPx is not None and isfinite(position.stopLossPx) and position.stopLossPx > 0:
+        prices.append(position.stopLossPx)
+    protection = (position.model_extra or {}).get("protection")
+    if isinstance(protection, list):
+        for order in protection:
+            if not isinstance(order, dict) or order.get("kind") != "sl":
+                continue
+            raw_price = order.get("price")
+            if isinstance(raw_price, bool) or not isinstance(raw_price, (int, float, str)):
+                continue
+            try:
+                price = float(raw_price)
+            except (ValueError, OverflowError):
+                continue
+            if isfinite(price) and price > 0:
+                prices.append(price)
+    # If the representations disagree, do not replace the tighter reported stop.
+    tightest = max if position.side == "long" else min
+    return tightest(prices, default=None)
+
+
 def _breakeven_action(
     position: Position,
     market: MarketDetail,
@@ -64,7 +87,7 @@ def _breakeven_action(
 
     direction = 1 if position.side == "long" else -1
     target_stop = entry * (1 + direction * risk.breakeven_lock_buffer_pct / 100)
-    current_stop = position.stopLossPx
+    current_stop = _current_stop_price(position)
     if current_stop is not None and (
         direction * (current_stop - target_stop) >= 0
         or isclose(current_stop, target_stop, rel_tol=1e-12)

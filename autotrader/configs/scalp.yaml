@@ -1,0 +1,31 @@
+# Short-target paper profile. Targets are distances from entry price.
+dry_run: true
+language: th
+decision_mode: rule_only
+rule_min_score: 69.0
+enable_legacy_screener: true
+enable_plan2_signals: false
+enable_supertrend_ema: false
+enable_obi_gate: true
+schedule_interval_minutes: 1
+
+screener:
+  whitelist_coins: [BTC, ETH, SOL, XRP, HYPE]
+  min_volume_24h_usdm: 10.0
+  # The runner uses one account snapshot per scan. Open at most one new position per scan.
+  top_candidates_for_llm: 1
+  min_screener_score: 69.0
+
+risk:
+  max_leverage_cap: 50
+  margin_allocation_pct: 0.05
+  max_open_positions: 3
+  min_rr_ratio: 1.5
+  # Start at 0.50% stop and 0.75% target, widened by the 15m ATR when needed.
+  max_atr_to_sl_ratio: 0.75
+  per_coin_cooldown_minutes: 5
+
+storage:
+  sqlite_path: data/scalp_trades.db
+  jsonl_path: logs/scalp_decisions.jsonl
+  paper_db_path: data/scalp_paper.db

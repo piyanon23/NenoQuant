@@ -58,7 +58,8 @@ def _entry_violations(
         violations.append("Daily loss stop has been reached.")
     if risk.equity_target_usd is not None and account.equityUsd >= risk.equity_target_usd:
         violations.append("Equity target has been reached.")
-    if len(account.positions) >= min(risk.max_open_positions, account.rules.maxPositions):
+    caps = [c for c in (risk.max_open_positions, account.rules.maxPositions) if c is not None and c > 0]
+    if caps and len(account.positions) >= min(caps):
         violations.append("Maximum open positions has been reached.")
     if decision.coin in account.unavailableMarkets:
         violations.append(f"{decision.coin} is unavailable for entry.")
@@ -97,7 +98,7 @@ def _entry_violations(
     take_profit = decision.takeProfitPct
     if stop is None or take_profit is None:
         violations.append("Both stopLossPct and takeProfitPct are required to open a position.")
-    elif stop > 0 and take_profit / stop < risk.min_rr_ratio:
+    elif stop > 0 and (take_profit / stop) + 1e-3 < risk.min_rr_ratio:
         violations.append(f"Reward-to-risk ratio is below {risk.min_rr_ratio:g}.")
     violations.extend(_protection_violations(decision, account.rules, market, leverage))
 

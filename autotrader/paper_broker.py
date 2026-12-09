@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -20,6 +20,16 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso(value: str) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 class PaperPortfolio:
     """Persistent simulated perpetuals portfolio stored in SQLite."""
 
@@ -29,10 +39,12 @@ class PaperPortfolio:
         *,
         starting_balance_usd: float = 100.0,
         taker_fee_pct: float = 0.035,
+        slippage_pct: float = 0.02,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.taker_fee_pct = taker_fee_pct
+        self.slippage_pct = max(0.0, float(slippage_pct))
         self._init_db(starting_balance_usd)
 
     @contextmanager
@@ -68,7 +80,8 @@ class PaperPortfolio:
                     stop_loss_pct REAL NOT NULL,
                     take_profit_pct REAL,
                     opened_at TEXT NOT NULL,
-                    reason TEXT NOT NULL DEFAULT ''
+                    reason TEXT NOT NULL DEFAULT '',
+                    open_fee_usd REAL NOT NULL DEFAULT 0.0
                 );
                 CREATE TABLE IF NOT EXISTS paper_trades (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,10 +98,14 @@ class PaperPortfolio:
                     closed_by TEXT NOT NULL,
                     opened_at TEXT NOT NULL,
                     closed_at TEXT NOT NULL,
-                    reason TEXT NOT NULL DEFAULT ''
+                    reason TEXT NOT NULL DEFAULT '',
+                    entry_fee_usd REAL NOT NULL DEFAULT 0.0,
+                    exit_fee_usd REAL NOT NULL DEFAULT 0.0,
+                    pnl_includes_entry_fee INTEGER NOT NULL DEFAULT 1
                 );
                 """
             )
+            self._migrate_schema(conn)
             row = conn.execute("SELECT id FROM paper_account WHERE id = 1").fetchone()
             if row is None:
                 conn.execute(
@@ -96,6 +113,84 @@ class PaperPortfolio:
                     "VALUES (1, ?, ?, ?)",
                     (float(starting_balance_usd), float(starting_balance_usd), _utc_now()),
                 )
+
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        trade_cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_trades)").fetchall()}
+        added_flag = False
+        if "entry_fee_usd" not in trade_cols:
+            conn.execute("ALTER TABLE paper_trades ADD COLUMN entry_fee_usd REAL NOT NULL DEFAULT 0.0")
+        if "exit_fee_usd" not in trade_cols:
+            conn.execute("ALTER TABLE paper_trades ADD COLUMN exit_fee_usd REAL NOT NULL DEFAULT 0.0")
+        if "pnl_includes_entry_fee" not in trade_cols:
+            conn.execute(
+                "ALTER TABLE paper_trades ADD COLUMN pnl_includes_entry_fee INTEGER NOT NULL DEFAULT 0"
+            )
+            added_flag = True
+
+        legacy_rows = conn.execute(
+            "SELECT id, size_usd, margin_usd, pnl_usd, fee_usd FROM paper_trades WHERE pnl_includes_entry_fee = 0"
+        ).fetchall()
+        inferred_legacy_fees = None
+        if legacy_rows and conn.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 0:
+            account = conn.execute(
+                "SELECT starting_balance_usd, realized_balance_usd FROM paper_account WHERE id = 1"
+            ).fetchone()
+            if account is not None:
+                recorded_pnl = conn.execute("SELECT COALESCE(SUM(pnl_usd), 0) FROM paper_trades").fetchone()[0]
+                gap = float(account["starting_balance_usd"]) + float(recorded_pnl) - float(account["realized_balance_usd"])
+                if gap >= 0:
+                    inferred_legacy_fees = gap
+        legacy_size = sum(float(row["size_usd"]) for row in legacy_rows)
+        if legacy_rows or added_flag:
+            for row in legacy_rows:
+                size_usd = float(row["size_usd"])
+                margin_usd = float(row["margin_usd"])
+                exit_fee = float(row["fee_usd"])
+                entry_fee = (
+                    inferred_legacy_fees * size_usd / legacy_size
+                    if inferred_legacy_fees is not None and legacy_size > 0
+                    else exit_fee if exit_fee > 0 else round(size_usd * (self.taker_fee_pct / 100.0), 4)
+                )
+                net_pnl = round(float(row["pnl_usd"]) - entry_fee, 4)
+                total_fee = round(entry_fee + exit_fee, 4)
+                roe_pct = round((net_pnl / margin_usd * 100.0) if margin_usd > 0 else 0.0, 2)
+                conn.execute(
+                    """
+                    UPDATE paper_trades
+                    SET pnl_usd = ?, roe_pct = ?, fee_usd = ?,
+                        entry_fee_usd = ?, exit_fee_usd = ?, pnl_includes_entry_fee = 1
+                    WHERE id = ?
+                    """,
+                    (net_pnl, roe_pct, total_fee, round(entry_fee, 4), round(exit_fee, 4), row["id"]),
+                )
+
+        pos_cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_positions)").fetchall()}
+        if "open_fee_usd" not in pos_cols:
+            conn.execute("ALTER TABLE paper_positions ADD COLUMN open_fee_usd REAL NOT NULL DEFAULT 0.0")
+            open_rows = conn.execute("SELECT coin, size_usd FROM paper_positions").fetchall()
+            if open_rows:
+                acc = conn.execute(
+                    "SELECT starting_balance_usd, realized_balance_usd FROM paper_account WHERE id = 1"
+                ).fetchone()
+                total_open_size = sum(float(r["size_usd"]) for r in open_rows)
+                inferred_total_open_fee = None
+                if acc is not None and total_open_size > 0:
+                    sum_trades_pnl = float(
+                        conn.execute("SELECT COALESCE(SUM(pnl_usd), 0.0) FROM paper_trades").fetchone()[0]
+                    )
+                    residual = (float(acc["starting_balance_usd"]) + sum_trades_pnl) - float(acc["realized_balance_usd"])
+                    if residual >= 0:
+                        inferred_total_open_fee = residual
+                for row in open_rows:
+                    size_usd = float(row["size_usd"])
+                    if inferred_total_open_fee is not None and total_open_size > 0:
+                        open_fee = inferred_total_open_fee * (size_usd / total_open_size)
+                    else:
+                        open_fee = size_usd * (self.taker_fee_pct / 100.0)
+                    conn.execute(
+                        "UPDATE paper_positions SET open_fee_usd = ? WHERE coin = ?",
+                        (round(open_fee, 6), row["coin"]),
+                    )
 
     def reset(self, starting_balance_usd: float = 100.0) -> None:
         with self._connect() as conn:
@@ -129,12 +224,14 @@ class PaperPortfolio:
 
         margin_usd = size_usd / leverage
         open_fee = size_usd * (self.taker_fee_pct / 100.0)
+        slip = self.slippage_pct / 100.0
+        fill_px = entry_px * (1.0 + slip) if side == "long" else entry_px * (1.0 - slip)
         if side == "long":
-            sl_px = entry_px * (1.0 - stop_loss_pct / 100.0)
-            tp_px = entry_px * (1.0 + take_profit_pct / 100.0) if take_profit_pct else None
+            sl_px = fill_px * (1.0 - stop_loss_pct / 100.0)
+            tp_px = fill_px * (1.0 + take_profit_pct / 100.0) if take_profit_pct else None
         else:
-            sl_px = entry_px * (1.0 + stop_loss_pct / 100.0)
-            tp_px = entry_px * (1.0 - take_profit_pct / 100.0) if take_profit_pct else None
+            sl_px = fill_px * (1.0 + stop_loss_pct / 100.0)
+            tp_px = fill_px * (1.0 - take_profit_pct / 100.0) if take_profit_pct else None
 
         with self._connect() as conn:
             existing = conn.execute("SELECT coin FROM paper_positions WHERE coin = ?", (coin,)).fetchone()
@@ -158,8 +255,8 @@ class PaperPortfolio:
                 """
                 INSERT INTO paper_positions (
                     coin, side, size_usd, margin_usd, leverage, entry_px, mark_px,
-                    stop_loss_px, take_profit_px, stop_loss_pct, take_profit_pct, opened_at, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    stop_loss_px, take_profit_px, stop_loss_pct, take_profit_pct, opened_at, reason, open_fee_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     coin,
@@ -167,7 +264,7 @@ class PaperPortfolio:
                     round(size_usd, 2),
                     round(margin_usd, 4),
                     int(leverage),
-                    float(entry_px),
+                    float(fill_px),
                     float(entry_px),
                     float(sl_px),
                     float(tp_px) if tp_px is not None else None,
@@ -175,6 +272,7 @@ class PaperPortfolio:
                     float(take_profit_pct) if take_profit_pct is not None else None,
                     now,
                     reason[:300],
+                    round(open_fee, 4),
                 ),
             )
         return {
@@ -183,7 +281,7 @@ class PaperPortfolio:
             "tool": "open_position",
             "coin": coin,
             "side": side,
-            "entryPx": entry_px,
+            "entryPx": fill_px,
             "sizeUsd": round(size_usd, 2),
             "marginUsd": round(margin_usd, 2),
             "stopLossPx": round(sl_px, 6),
@@ -246,6 +344,7 @@ class PaperPortfolio:
         fraction: float = 1.0,
         closed_by: str = "SIGNAL",
         reason: str = "",
+        apply_slippage: bool = True,
     ) -> dict[str, Any]:
         frac = max(0.1, min(1.0, float(fraction)))
         with self._connect() as conn:
@@ -254,10 +353,15 @@ class PaperPortfolio:
                 return {"ok": False, "error": "position_not_found", "coin": coin}
 
             entry_px = float(pos["entry_px"])
-            px = exit_px if exit_px > 0 else float(pos["mark_px"])
+            raw_px = exit_px if exit_px > 0 else float(pos["mark_px"])
+            side = pos["side"]
+            slip = (self.slippage_pct / 100.0) if apply_slippage else 0.0
+            px = raw_px * (1.0 - slip) if side == "long" else raw_px * (1.0 + slip)
+
             size_closed = float(pos["size_usd"]) * frac
             margin_closed = float(pos["margin_usd"]) * frac
-            side = pos["side"]
+            open_fee_total = float(pos["open_fee_usd"]) if "open_fee_usd" in pos.keys() else 0.0
+            entry_fee_closed = open_fee_total * frac
 
             raw_pnl = (
                 ((px - entry_px) / entry_px) * size_closed
@@ -265,21 +369,26 @@ class PaperPortfolio:
                 else ((entry_px - px) / entry_px) * size_closed
             )
             close_fee = size_closed * (self.taker_fee_pct / 100.0)
-            net_pnl = raw_pnl - close_fee
+            # realized_balance_usd already deducted open_fee on open_position; credit raw_pnl - close_fee.
+            balance_delta = raw_pnl - close_fee
+            # Trade-level net_pnl includes both entry and exit fees for exact reconciliation.
+            net_pnl = raw_pnl - entry_fee_closed - close_fee
+            total_fee = entry_fee_closed + close_fee
             roe_pct = (net_pnl / margin_closed * 100.0) if margin_closed > 0 else 0.0
 
             _, realized = self._get_balances(conn)
             now = _utc_now()
             conn.execute(
                 "UPDATE paper_account SET realized_balance_usd = ?, updated_at = ? WHERE id = 1",
-                (realized + net_pnl, now),
+                (realized + balance_delta, now),
             )
             conn.execute(
                 """
                 INSERT INTO paper_trades (
                     coin, side, leverage, size_usd, margin_usd, entry_px, exit_px,
-                    pnl_usd, roe_pct, fee_usd, closed_by, opened_at, closed_at, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pnl_usd, roe_pct, fee_usd, closed_by, opened_at, closed_at, reason,
+                    entry_fee_usd, exit_fee_usd, pnl_includes_entry_fee
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """,
                 (
                     coin,
@@ -291,22 +400,29 @@ class PaperPortfolio:
                     px,
                     round(net_pnl, 4),
                     round(roe_pct, 2),
-                    round(close_fee, 4),
+                    round(total_fee, 4),
                     closed_by,
                     pos["opened_at"],
                     now,
                     reason[:300],
+                    round(entry_fee_closed, 4),
+                    round(close_fee, 4),
                 ),
             )
             if frac >= 0.999:
                 conn.execute("DELETE FROM paper_positions WHERE coin = ?", (coin,))
             else:
                 conn.execute(
-                    "UPDATE paper_positions SET size_usd = ?, margin_usd = ?, mark_px = ? WHERE coin = ?",
+                    """
+                    UPDATE paper_positions
+                    SET size_usd = ?, margin_usd = ?, mark_px = ?, open_fee_usd = ?
+                    WHERE coin = ?
+                    """,
                     (
                         round(float(pos["size_usd"]) - size_closed, 2),
                         round(float(pos["margin_usd"]) - margin_closed, 4),
-                        px,
+                        raw_px,
+                        round(max(0.0, open_fee_total - entry_fee_closed), 4),
                         coin,
                     ),
                 )
@@ -321,6 +437,8 @@ class PaperPortfolio:
             "exitPx": px,
             "pnlUsd": round(net_pnl, 4),
             "roePct": round(roe_pct, 2),
+            "entryFeeUsd": round(entry_fee_closed, 4),
+            "exitFeeUsd": round(close_fee, 4),
             "closedBy": closed_by,
             "reason": reason[:300],
         }
@@ -340,17 +458,19 @@ class PaperPortfolio:
             sl_px = float(pos["stop_loss_px"])
             tp_px = float(pos["take_profit_px"]) if pos["take_profit_px"] is not None else None
 
-            hit: tuple[float, str] | None = None
+            hit: tuple[float, str, bool] | None = None
             if side == "long":
                 if px <= sl_px:
-                    hit = (sl_px, "SL")
+                    # Stop-market fills at the gapped market price (<= sl_px) plus adverse slippage.
+                    hit = (min(sl_px, px), "SL", True)
                 elif tp_px is not None and px >= tp_px:
-                    hit = (tp_px, "TP")
+                    # Take-profit limit fills at tp_px (no gap windfall).
+                    hit = (tp_px, "TP", False)
             else:
                 if px >= sl_px:
-                    hit = (sl_px, "SL")
+                    hit = (max(sl_px, px), "SL", True)
                 elif tp_px is not None and px <= tp_px:
-                    hit = (tp_px, "TP")
+                    hit = (tp_px, "TP", False)
 
             if hit is not None:
                 res = self.close_position(
@@ -359,6 +479,7 @@ class PaperPortfolio:
                     fraction=1.0,
                     closed_by=hit[1],
                     reason=f"Auto-closed on {hit[1]} (mark=${px:.4f})",
+                    apply_slippage=hit[2],
                 )
                 auto_closed.append(res)
             else:
@@ -372,6 +493,9 @@ class PaperPortfolio:
             pos_rows = conn.execute("SELECT * FROM paper_positions ORDER BY opened_at ASC").fetchall()
             trade_rows = conn.execute(
                 "SELECT * FROM paper_trades ORDER BY id DESC LIMIT 15"
+            ).fetchall()
+            all_closed = conn.execute(
+                "SELECT pnl_usd, closed_at FROM paper_trades"
             ).fetchall()
 
         positions: list[Position] = []
@@ -423,7 +547,12 @@ class PaperPortfolio:
             )
             for t in trade_rows
         ]
-        pnl_24h = sum(float(t["pnl_usd"]) for t in trade_rows)
+        cutoff_24h = datetime.now(timezone.utc) - timedelta(hours=24)
+        pnl_24h = 0.0
+        for t in all_closed:
+            closed_dt = _parse_iso(t["closed_at"])
+            if closed_dt is not None and closed_dt >= cutoff_24h:
+                pnl_24h += float(t["pnl_usd"])
 
         return AccountState.model_validate(
             {

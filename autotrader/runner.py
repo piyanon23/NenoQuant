@@ -109,9 +109,11 @@ def run_cycle(
         )
     if regime is None:
         regime = get_crypto_regime()
+    acc_cache_tag = " [cached]" if getattr(client, "last_account_from_cache", False) else ""
+    max_pos_label = str(account.rules.maxPositions) if account.rules.maxPositions else "unlimited"
     _log(
-        f"Account: equity=${account.equityUsd:.2f} free=${account.freeMarginUsd:.2f} "
-        f"positions={len(account.positions)}/{account.rules.maxPositions} | "
+        f"Account{acc_cache_tag}: equity=${account.equityUsd:.2f} free=${account.freeMarginUsd:.2f} "
+        f"positions={len(account.positions)}/{max_pos_label} | "
         f"Regime: {regime.zone} ({regime.score:.1f}/100)"
     )
 
@@ -208,7 +210,8 @@ def run_cycle(
         _log("Action cap already reached in Phase 1; skipping new entry scan.")
         return summary
 
-    if len(account.positions) >= min(config.risk.max_open_positions, account.rules.maxPositions):
+    pos_caps = [c for c in (config.risk.max_open_positions, account.rules.maxPositions) if c is not None and c > 0]
+    if pos_caps and len(account.positions) >= min(pos_caps):
         _log("Max open positions reached; skipping new entry scan.")
         return summary
 
@@ -310,6 +313,19 @@ def run_cycle(
     if not top_candidates:
         _log("No A+ setups passed screener. Standing by (0 LLM tokens used).")
         return summary
+
+    # Refresh live account before Phase 3/4 when using a cached flat snapshot
+    if getattr(client, "last_account_from_cache", False) and isinstance(client, HyperliquidDirectClient):
+        account = client.get_account(force_refresh=True)
+        max_pos_label = str(account.rules.maxPositions) if account.rules.maxPositions else "unlimited"
+        _log(
+            f"Account [live refresh]: equity=${account.equityUsd:.2f} free=${account.freeMarginUsd:.2f} "
+            f"positions={len(account.positions)}/{max_pos_label}"
+        )
+        pos_caps = [c for c in (config.risk.max_open_positions, account.rules.maxPositions) if c is not None and c > 0]
+        if pos_caps and len(account.positions) >= min(pos_caps):
+            _log("Max open positions reached after live refresh; skipping new entry.")
+            return summary
 
     # 4. Phase 3 & 4: Decision Engine (rule_only | single_veto | multi_agent) -> Guardrails -> Execution
     if config.decision_mode != "rule_only" and (quick_llm is None or deep_llm is None):
@@ -568,13 +584,26 @@ def main(argv: list[str] | None = None) -> int:
         _log(f"Starting continuous loop every {config.schedule_interval_minutes}m (dry_run={dry_run})")
         try:
             while True:
-                run_cycle(
-                    client,
-                    config,
-                    store,
-                    regime=regime_override,
-                    enable_telegram=not args.no_telegram,
-                )
+                try:
+                    run_cycle(
+                        client,
+                        config,
+                        store,
+                        regime=regime_override,
+                        enable_telegram=not args.no_telegram,
+                    )
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    err_lower = str(exc).lower()
+                    retry_sec = (
+                        30
+                        if ("busy" in err_lower or "rate limit" in err_lower or "429" in err_lower)
+                        else min(60, interval_sec)
+                    )
+                    _log(f"Cycle error (retrying in {retry_sec}s): {exc}")
+                    time.sleep(retry_sec)
+                    continue
                 time.sleep(interval_sec)
         except KeyboardInterrupt:
             _log("Stopped by user.")

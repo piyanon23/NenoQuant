@@ -28,7 +28,7 @@ class AccountRules(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     maxActionsPerCall: int = 3
-    maxPositions: int = 5
+    maxPositions: int | None = None
     stopLossPct: PctBounds = Field(default_factory=lambda: PctBounds(min=0.5, max=25.0))
     takeProfitPct: PctBounds = Field(default_factory=lambda: PctBounds(min=0.5, max=300.0))
     minOrderUsd: float = 11.0
@@ -346,6 +346,7 @@ class RiskConfig(BaseModel):
     profile: Literal["conservative", "balanced", "aggressive"] = "balanced"
     max_leverage_cap: int = 20
     margin_allocation_pct: float = 0.30
+    fixed_notional_usd: float | None = None
     max_open_positions: int = 3
     min_confidence: float = 0.70
     min_rr_ratio: float = 2.0
