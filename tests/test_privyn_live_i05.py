@@ -399,6 +399,104 @@ class LiveComboTests(unittest.TestCase):
             self.assertEqual(len(client.closes), 1)
             self.assertIsNone(runner.state["open_position"])
 
+    def test_adopted_position_preserves_strategy_max_hold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pos = Position(
+                coin="AVAX",
+                side="short",
+                sizeUsd=85.0,
+                entryPx=5.68,
+                leverage=10,
+                unrealizedPnlUsd=0.0,
+                returnOnMarginPct=0.0,
+                liquidationPx=6.2,
+                protection=(),
+            )
+            client = FakeLiveClient(_account(positions=(pos,)))
+            runner = LiveI05Runner(
+                client,
+                output_dir=Path(tmp),
+                wall_time=lambda: 1_700_000_000.0,
+                sleep_fn=lambda _: None,
+            )
+            runner.state["seen_signals"] = ["J01:AVAX:1699999500000:short"]
+            runner.state["open_position"] = None
+            runner._reconcile_open(client.get_account(), 1_700_000_000)
+            tracked = runner.state["open_position"]
+            self.assertEqual(tracked["strategy_id"], "J01")
+            self.assertEqual(tracked["max_hold_seconds"], 18000)
+            self.assertEqual(tracked["exit_mode"], "breakeven")
+
+            # Without seen_signals match, non-BTC / <=10x falls back to 5h
+            runner.state["seen_signals"] = []
+            runner.state["open_position"] = None
+            runner._reconcile_open(client.get_account(), 1_700_000_000)
+            tracked2 = runner.state["open_position"]
+            self.assertEqual(tracked2["strategy_id"], "adopted")
+            self.assertEqual(tracked2["max_hold_seconds"], 18000)
+
+    def test_get_account_retries_transient_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeLiveClient(_account())
+            calls = {"n": 0}
+            orig_get = client.get_account
+
+            def flaky_get():
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("temporary gateway 502")
+                return orig_get()
+
+            client.get_account = flaky_get  # type: ignore[method-assign]
+            sleeps: list[float] = []
+            runner = LiveI05Runner(
+                client,
+                output_dir=Path(tmp),
+                wall_time=lambda: 1_700_000_000.0,
+                sleep_fn=lambda s: sleeps.append(s),
+            )
+            acc = runner._get_account_with_retry()
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(sleeps, [2.0])
+            self.assertEqual(acc.mode, "real")
+
+    def test_ws_price_stream_prefers_fresh_ws_and_wakes_on_trigger(self) -> None:
+        import threading
+        from autotrader.hl_ws_price import HyperliquidPriceStream
+
+        now = [1_700_000_000.0]
+        stream = HyperliquidPriceStream(wall_time=lambda: now[0])
+        stream.update_mids({"BTC": "50000.0"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeLiveClient(_account())
+            runner = LiveI05Runner(
+                client,
+                output_dir=Path(tmp),
+                mid_price_fetcher=lambda _coin: 49999.0,
+                wall_time=lambda: now[0],
+                sleep_fn=lambda _: None,
+                price_stream=stream,
+            )
+            # Fresh WS price is preferred over HTTP fallback
+            self.assertEqual(runner._get_live_price("BTC"), 50000.0)
+            # Stale WS price (>10s) falls back to HTTP
+            now[0] += 15.0
+            self.assertEqual(runner._get_live_price("BTC"), 49999.0)
+
+            # Trigger wakeup fires immediately when price crosses target
+            stream.update_mids({"BTC": "50000.0"})
+            woke: list[bool] = []
+
+            def waiter() -> None:
+                woke.append(stream.wait_for_trigger("BTC", "long", 50300.0, timeout=2.0))
+
+            t = threading.Thread(target=waiter)
+            t.start()
+            stream.update_mids({"BTC": "50310.0"})
+            t.join(timeout=1.0)
+            self.assertEqual(woke, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

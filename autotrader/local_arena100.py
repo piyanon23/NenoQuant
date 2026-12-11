@@ -10,6 +10,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -52,6 +53,30 @@ def is_retired(spec: ArenaSpec) -> bool:
 
 
 ACTIVE_SPECS: tuple[ArenaSpec, ...] = tuple(s for s in SPECS if not is_retired(s))
+
+# Paper-only copies of the current top 10. These preserve the source entry
+# rules and risk sizing while comparing an earlier, ratcheting stop policy.
+SL_TEST_SOURCE_SIDS: tuple[str, ...] = (
+    "J01", "I10", "I05", "I01", "F01", "D02", "F02", "J02", "B05", "C08",
+)
+SL_TEST_ACTIVATION_PCT = 0.006  # 0.6% favorable move from entry
+SL_TEST_LOCK_PCT = 0.003       # first stop locks +0.3% from entry
+SL_TEST_TRAIL_GAP_PCT = 0.015  # then trails the best price by 1.5%
+_SPEC_BY_SID = {spec.sid: spec for spec in SPECS}
+SL_TEST_SPECS: tuple[ArenaSpec, ...] = tuple(
+    replace(
+        _SPEC_BY_SID[source_sid],
+        sid=f"SL{index:02d}",
+        name=f"SL Trail Test | {source_sid} {_SPEC_BY_SID[source_sid].name}",
+        exit_mode="early_trail_06",
+    )
+    for index, source_sid in enumerate(SL_TEST_SOURCE_SIDS, start=1)
+)
+SL_TEST_SOURCE_BY_CLONE = {
+    spec.sid: source_sid
+    for spec, source_sid in zip(SL_TEST_SPECS, SL_TEST_SOURCE_SIDS)
+}
+ALL_SPECS: tuple[ArenaSpec, ...] = SPECS + SL_TEST_SPECS
 
 
 def utc(seconds: int | float) -> str:
@@ -99,6 +124,8 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             target_price REAL NOT NULL,
             initial_sl_dist REAL NOT NULL,
             partial_done INTEGER NOT NULL DEFAULT 0,
+            sl_armed INTEGER NOT NULL DEFAULT 0,
+            favorable_price REAL NOT NULL DEFAULT 0,
             PRIMARY KEY (sid, coin)
         );
         CREATE TABLE IF NOT EXISTS trades (
@@ -123,7 +150,12 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             v TEXT NOT NULL
         );
     """)
-    for spec in SPECS:
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(open_positions)")}
+    if "sl_armed" not in columns:
+        conn.execute("ALTER TABLE open_positions ADD COLUMN sl_armed INTEGER NOT NULL DEFAULT 0")
+    if "favorable_price" not in columns:
+        conn.execute("ALTER TABLE open_positions ADD COLUMN favorable_price REAL NOT NULL DEFAULT 0")
+    for spec in ALL_SPECS:
         conn.execute(
             "INSERT OR IGNORE INTO strategies (sid, family, name, balance_usd) VALUES (?, ?, ?, ?)",
             (spec.sid, spec.family, spec.name, spec.starting_equity_usd),
@@ -228,11 +260,19 @@ def evaluate_exit_step(
 
     # 3) Dynamic Exit adjustments (Breakeven / Partial 50% / ATR Trailing)
     mode = spec.exit_mode
+    base_mode = (
+        _SPEC_BY_SID[SL_TEST_SOURCE_BY_CLONE[spec.sid]].exit_mode
+        if spec.sid in SL_TEST_SOURCE_BY_CLONE else mode
+    )
     new_stop = stop
     partial_done = int(pos.get("partial_done", 0))
     new_notional = notional
+    sl_armed = int(pos.get("sl_armed", 0))
+    favorable_price = float(pos.get("favorable_price", 0.0) or 0.0)
+    next_sl_armed = sl_armed
+    next_favorable_price = favorable_price
 
-    if mode == "partial_50" and partial_done == 0 and sl_dist > 0:
+    if base_mode == "partial_50" and partial_done == 0 and sl_dist > 0:
         r1_px = entry + sl_dist if side == 1 else entry - sl_dist
         hit_r1 = (side == 1 and h >= r1_px) or (side == -1 and l <= r1_px)
         if hit_r1:
@@ -243,13 +283,13 @@ def evaluate_exit_step(
             be_px = entry * (1.0 + 0.0022) if side == 1 else entry * (1.0 - 0.0022)
             new_stop = max(new_stop, be_px) if side == 1 else min(new_stop, be_px)
 
-    if mode == "breakeven" and sl_dist > 0:
+    if base_mode == "breakeven" and sl_dist > 0:
         r1_px = entry + sl_dist if side == 1 else entry - sl_dist
         if (side == 1 and h >= r1_px) or (side == -1 and l <= r1_px):
             be_px = entry * (1.0 + 0.0022) if side == 1 else entry * (1.0 - 0.0022)
             new_stop = max(new_stop, be_px) if side == 1 else min(new_stop, be_px)
 
-    if mode == "partial_trail" and partial_done == 0:
+    if base_mode == "partial_trail" and partial_done == 0:
         tp1_px = entry * 1.015 if side == 1 else entry * 0.985
         if (side == 1 and h >= tp1_px) or (side == -1 and l <= tp1_px):
             part = notional * 0.40
@@ -259,21 +299,50 @@ def evaluate_exit_step(
             be_px = entry * (1.0 + 0.0022) if side == 1 else entry * (1.0 - 0.0022)
             new_stop = max(new_stop, be_px) if side == 1 else min(new_stop, be_px)
 
-    if mode in ("atr_trail", "partial_trail") and atr_val > 0:
-        if mode == "atr_trail" or partial_done == 1:
+    if base_mode in ("atr_trail", "partial_trail") and atr_val > 0:
+        if base_mode == "atr_trail" or partial_done == 1:
             if side == 1 and c > entry + 0.5 * sl_dist:
                 new_stop = max(new_stop, c - 2.0 * atr_val)
             elif side == -1 and c < entry - 0.5 * sl_dist:
                 new_stop = min(new_stop, c + 2.0 * atr_val)
 
-    if new_stop != stop or partial_done != int(pos.get("partial_done", 0)):
+    if mode == "early_trail_06":
+        favorable = h if side == 1 else l
+        favorable_move = side * (favorable / max(entry, 1e-9) - 1.0)
+        if not sl_armed and favorable_move >= SL_TEST_ACTIVATION_PCT:
+            next_sl_armed = 1
+            next_favorable_price = favorable
+        elif sl_armed:
+            if favorable_price <= 0:
+                next_favorable_price = favorable
+            elif side == 1:
+                next_favorable_price = max(favorable_price, favorable)
+            else:
+                next_favorable_price = min(favorable_price, favorable)
+
+        if next_sl_armed:
+            lock_price = entry * (1.0 + side * SL_TEST_LOCK_PCT)
+            trail_price = next_favorable_price * (1.0 - side * SL_TEST_TRAIL_GAP_PCT)
+            if side == 1:
+                new_stop = max(new_stop, lock_price, trail_price)
+            else:
+                new_stop = min(new_stop, lock_price, trail_price)
+
+    if (new_stop != stop
+            or partial_done != int(pos.get("partial_done", 0))
+            or next_sl_armed != sl_armed
+            or next_favorable_price != favorable_price):
         conn.execute(
-            "UPDATE open_positions SET stop_price = ?, notional_usd = ?, partial_done = ? WHERE sid = ? AND coin = ?",
-            (round(new_stop, 6), round(new_notional, 2), partial_done, pos["sid"], pos["coin"]),
+            """UPDATE open_positions SET stop_price = ?, notional_usd = ?, partial_done = ?,
+               sl_armed = ?, favorable_price = ? WHERE sid = ? AND coin = ?""",
+            (round(new_stop, 6), round(new_notional, 2), partial_done,
+             next_sl_armed, round(next_favorable_price, 6), pos["sid"], pos["coin"]),
         )
         pos["stop_price"] = round(new_stop, 6)
         pos["notional_usd"] = round(new_notional, 2)
         pos["partial_done"] = partial_done
+        pos["sl_armed"] = next_sl_armed
+        pos["favorable_price"] = round(next_favorable_price, 6)
 
     # 4) Time stop
     if closed_at - int(pos["opened_at"]) >= spec.max_hold_seconds:
@@ -433,7 +502,7 @@ def run_cycle(conn: sqlite3.Connection, base_dir: Path) -> dict:
 
     # Compute online rolling performance weights (last 10 closed trades per strategy) for K01 Meta-Ensemble
     online_weights: dict[str, float] = {}
-    for spec in SPECS:
+    for spec in ALL_SPECS:
         if spec.family == "K":
             continue
         rec = conn.execute(
@@ -475,7 +544,7 @@ def run_cycle(conn: sqlite3.Connection, base_dir: Path) -> dict:
     closed_cnt = 0
     conn.row_factory = sqlite3.Row
 
-    for spec in SPECS:
+    for spec in ALL_SPECS:
         tf = spec.interval
         # 1) Exits on open positions for this strategy
         open_rows = [dict(r) for r in conn.execute("SELECT * FROM open_positions WHERE sid = ?", (spec.sid,))]
@@ -520,7 +589,9 @@ def run_cycle(conn: sqlite3.Connection, base_dir: Path) -> dict:
             last_bar_ms[lkey] = max(prev_ms, b_ms)
             close_s = candle_close_seconds(latest)
             sig = evaluate_signal(spec, coin, ctx)
-            if sig in ("LONG", "SHORT") and spec.family not in ("K", "L") and not spec.rule.startswith("inv_"):
+            if (sig in ("LONG", "SHORT") and spec.family not in ("K", "L")
+                    and not spec.sid.startswith("SL")
+                    and not spec.rule.startswith("inv_")):
                 votes_by_coin[coin].append((spec.sid, spec.family, sig))
             if now_s - close_s > MAX_SIGNAL_AGE_SECONDS:
                 continue
@@ -535,11 +606,19 @@ def run_cycle(conn: sqlite3.Connection, base_dir: Path) -> dict:
     _kv_set(conn, "cooldowns", cooldowns)
     conn.commit()
 
-    exp = export_arena_files(conn, base_dir)
+    exp = export_arena_files(conn, base_dir, specs=ALL_SPECS)
     health = {
         "status": "ok",
         "updated_utc": utc(now_s),
         "strategy_count": len(ACTIVE_SPECS),
+        "sl_test_strategy_count": len(SL_TEST_SPECS),
+        "total_running_count": len(ACTIVE_SPECS) + len(SL_TEST_SPECS),
+        "sl_test_policy": {
+            "activation_pct": SL_TEST_ACTIVATION_PCT * 100,
+            "minimum_lock_pct": SL_TEST_LOCK_PCT * 100,
+            "trail_gap_pct": SL_TEST_TRAIL_GAP_PCT * 100,
+            "sources": list(SL_TEST_SOURCE_SIDS),
+        },
         "retired_count": len(SPECS) - len(ACTIVE_SPECS),
         "opened_this_cycle": opened_cnt,
         "closed_this_cycle": closed_cnt,
@@ -574,7 +653,10 @@ def main() -> int:
     lock_file.flush()
 
     conn = init_db(args.data_dir / "arena100.db")
-    print(f"[{utc(time.time())}] Starting Local Arena ({len(ACTIVE_SPECS)} active / {len(SPECS) - len(ACTIVE_SPECS)} retired) -> {args.data_dir}")
+    print(
+        f"[{utc(time.time())}] Starting Local Arena ({len(ACTIVE_SPECS)} base active + "
+        f"{len(SL_TEST_SPECS)} SL tests / {len(SPECS) - len(ACTIVE_SPECS)} retired) -> {args.data_dir}"
+    )
     while True:
         try:
             h = run_cycle(conn, args.data_dir)

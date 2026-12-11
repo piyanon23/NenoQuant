@@ -151,6 +151,68 @@ class TestLocalArena100(unittest.TestCase):
         ctx["cross_breadth_15m"] = 0.40
         self.assertIsNone(astrat.evaluate_signal(k01, "BTC", ctx))
 
+    def test_top10_sl_test_specs_are_independent_copies(self) -> None:
+        self.assertEqual(len(arena.SL_TEST_SPECS), 10)
+        self.assertEqual(len({s.sid for s in arena.SL_TEST_SPECS}), 10)
+        source_by_sid = {s.sid: s for s in astrat.SPECS}
+        for clone, source_sid in zip(arena.SL_TEST_SPECS, arena.SL_TEST_SOURCE_SIDS):
+            source = source_by_sid[source_sid]
+            self.assertEqual(clone.rule, source.rule)
+            self.assertEqual(clone.params, source.params)
+            self.assertEqual(clone.interval, source.interval)
+            self.assertEqual(clone.coins, source.coins)
+            self.assertEqual(clone.exit_mode, "early_trail_06")
+            self.assertNotEqual(clone.sid, source.sid)
+
+        with TemporaryDirectory() as td:
+            conn = arena.init_db(Path(td) / "arena100.db")
+            leaderboard, _, _ = aexp.compute_strategy_metrics(conn, specs=arena.ALL_SPECS)
+            self.assertEqual(len(leaderboard), len(astrat.SPECS) + 10)
+            self.assertEqual(next(r for r in leaderboard if r["sid"] == "SL01")["family"], "T")
+            conn.close()
+
+    def test_early_trailing_stop_arms_and_ratchets_long_and_short(self) -> None:
+        with TemporaryDirectory() as td:
+            conn = arena.init_db(Path(td) / "arena100.db")
+            conn.row_factory = arena.sqlite3.Row
+            spec = next(s for s in arena.SL_TEST_SPECS if s.sid == "SL01")
+            bar0 = {"t": 1_700_000_000_000, "T": 1_700_000_899_999,
+                    "o": 100.0, "h": 100.2, "l": 99.8, "c": 100.0, "v": 1000.0}
+
+            self.assertTrue(arena.try_open_position(conn, spec, "ETH", "LONG", bar0))
+            pos = dict(conn.execute("SELECT * FROM open_positions WHERE sid = 'SL01'").fetchone())
+            arm_bar = {"t": 1_700_000_900_000, "T": 1_700_001_799_999,
+                       "o": 100.2, "h": 100.8, "l": 100.1, "c": 100.5, "v": 1000.0}
+            closed, _ = arena.evaluate_exit_step(conn, spec, pos, arm_bar, atr_val=0.4)
+            self.assertFalse(closed)
+            self.assertEqual(pos["sl_armed"], 1)
+            first_stop = pos["stop_price"]
+            self.assertGreater(first_stop, pos["entry_price"])
+
+            higher_bar = {"t": 1_700_001_800_000, "T": 1_700_002_699_999,
+                          "o": 100.9, "h": 102.0, "l": 100.9, "c": 101.6, "v": 1000.0}
+            closed, _ = arena.evaluate_exit_step(conn, spec, pos, higher_bar, atr_val=0.4)
+            self.assertFalse(closed)
+            self.assertGreater(pos["stop_price"], first_stop)
+
+            short_spec = next(s for s in arena.SL_TEST_SPECS if s.sid == "SL01")
+            self.assertTrue(arena.try_open_position(conn, short_spec, "BTC", "SHORT", bar0))
+            short = dict(conn.execute("SELECT * FROM open_positions WHERE sid = 'SL01' AND coin = 'BTC'").fetchone())
+            short_arm = {"t": 1_700_000_900_000, "T": 1_700_001_799_999,
+                         "o": 99.7, "h": 99.9, "l": 99.2, "c": 99.5, "v": 1000.0}
+            closed, _ = arena.evaluate_exit_step(conn, short_spec, short, short_arm, atr_val=0.4)
+            self.assertFalse(closed)
+            self.assertEqual(short["sl_armed"], 1)
+            first_short_stop = short["stop_price"]
+            self.assertLess(first_short_stop, short["entry_price"])
+
+            lower_bar = {"t": 1_700_001_800_000, "T": 1_700_002_699_999,
+                         "o": 99.2, "h": 99.4, "l": 97.9, "c": 98.1, "v": 1000.0}
+            closed, _ = arena.evaluate_exit_step(conn, short_spec, short, lower_bar, atr_val=0.4)
+            self.assertFalse(closed)
+            self.assertLess(short["stop_price"], first_short_stop)
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

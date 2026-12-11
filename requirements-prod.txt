@@ -1,0 +1,5 @@
+pydantic>=2.7
+PyYAML>=6.0
+requests>=2.31
+mcp>=1.2
+websockets>=16,<17

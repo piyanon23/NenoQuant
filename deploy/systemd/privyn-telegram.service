@@ -1,0 +1,18 @@
+[Unit]
+Description=Privyn Telegram Hourly Report Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__APP_DIR__/.venv/bin/python -B -u -m autotrader.telegram_hourly_daemon --data-dir logs/telegram_hourly_daemon --minute 40
+Restart=always
+RestartSec=15
+StandardOutput=append:__APP_DIR__/logs/telegram_hourly_daemon/runner.log
+StandardError=append:__APP_DIR__/logs/telegram_hourly_daemon/runner.log
+
+[Install]
+WantedBy=multi-user.target

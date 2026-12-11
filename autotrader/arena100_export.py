@@ -7,6 +7,7 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Sequence
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -20,8 +21,19 @@ TRADE_CSV_FIELDS = (
 )
 
 
-def compute_strategy_metrics(conn: sqlite3.Connection) -> tuple[list[dict], list[dict], list[dict]]:
+def compute_strategy_metrics(
+    conn: sqlite3.Connection,
+    specs: Sequence | None = None,
+) -> tuple[list[dict], list[dict], list[dict]]:
     """Compute Leaderboard rows (100), Open Positions, and All Closed Trades from SQLite."""
+    specs = tuple(SPECS if specs is None else specs)
+    family_names = dict(FAMILY_NAMES)
+    if any(spec.sid.startswith("SL") for spec in specs):
+        family_names["T"] = "Top_10_SL_Test"
+    for spec in specs:
+        family = "T" if spec.sid.startswith("SL") else spec.family
+        if family not in family_names:
+            family_names[family] = "Top_10_SL_Test"
     conn.row_factory = sqlite3.Row
     balances = {r["sid"]: float(r["balance_usd"]) for r in conn.execute("SELECT sid, balance_usd FROM strategies")}
     open_rows = [dict(r) for r in conn.execute("SELECT * FROM open_positions ORDER BY sid, coin")]
@@ -35,9 +47,9 @@ def compute_strategy_metrics(conn: sqlite3.Connection) -> tuple[list[dict], list
     for row in reversed(trade_rows):  # chronological for drawdown
         trades_by_sid[row["sid"]].append(row)
 
-    spec_map = {s.sid: s for s in SPECS}
+    spec_map = {s.sid: s for s in specs}
     leaderboard: list[dict] = []
-    for spec in SPECS:
+    for spec in specs:
         sid = spec.sid
         tlist = trades_by_sid.get(sid, [])
         pnls = [float(t["net_pnl_usd"]) for t in tlist]
@@ -78,10 +90,11 @@ def compute_strategy_metrics(conn: sqlite3.Connection) -> tuple[list[dict], list
         )
         opens = open_by_sid.get(sid, [])
         open_desc = ", ".join(f"{o['coin']} {o['side']}" for o in opens) if opens else ""
+        family = "T" if spec.sid.startswith("SL") else spec.family
         leaderboard.append({
             "sid": sid,
-            "family": spec.family,
-            "family_name": FAMILY_NAMES[spec.family],
+            "family": family,
+            "family_name": family_names[family],
             "name": spec.name,
             "interval": spec.interval,
             "leverage": spec.leverage,
@@ -106,11 +119,11 @@ def compute_strategy_metrics(conn: sqlite3.Connection) -> tuple[list[dict], list
     # Attach readable strategy_name to open_rows & trade_rows
     for r in open_rows:
         s = spec_map.get(r["sid"])
-        r["family"] = s.family if s else ""
+        r["family"] = ("T" if s.sid.startswith("SL") else s.family) if s else ""
         r["strategy_name"] = s.name if s else r["sid"]
     for r in trade_rows:
         s = spec_map.get(r["sid"])
-        r["family"] = s.family if s else ""
+        r["family"] = ("T" if s.sid.startswith("SL") else s.family) if s else ""
         r["strategy_name"] = s.name if s else r["sid"]
 
     return leaderboard, open_rows, trade_rows
@@ -125,9 +138,21 @@ def _style_header(ws) -> None:
     ws.freeze_panes = "A2"
 
 
-def export_arena_files(conn: sqlite3.Connection, base_dir: Path) -> dict:
+def export_arena_files(
+    conn: sqlite3.Connection,
+    base_dir: Path,
+    specs: Sequence | None = None,
+) -> dict:
     """Atomically write arena100_trades.csv (1 file) and arena100_report.xlsx (1 workbook, 14 sheets)."""
-    leaderboard, open_rows, trade_rows = compute_strategy_metrics(conn)
+    specs = tuple(SPECS if specs is None else specs)
+    leaderboard, open_rows, trade_rows = compute_strategy_metrics(conn, specs=specs)
+    family_names = dict(FAMILY_NAMES)
+    if any(spec.sid.startswith("SL") for spec in specs):
+        family_names["T"] = "Top_10_SL_Test"
+    for spec in specs:
+        family = "T" if spec.sid.startswith("SL") else spec.family
+        if family not in family_names:
+            family_names[family] = "Top_10_SL_Test"
 
     # 1) Single unified CSV for all closed trades
     csv_path = base_dir / "arena100_trades.csv"
@@ -167,7 +192,7 @@ def export_arena_files(conn: sqlite3.Connection, base_dir: Path) -> dict:
         "Avg_WR_%", "Open_Positions", "Graduated", "Best_Strategy", "Best_Net_PnL",
     ])
     fam_summary_out: list[dict] = []
-    for fcode, fname in FAMILY_NAMES.items():
+    for fcode, fname in family_names.items():
         frows = [r for r in leaderboard if r["family"] == fcode]
         tot_net = round(sum(r["net_pnl_usd"] for r in frows), 2)
         avg_net = round(tot_net / len(frows), 2) if frows else 0.0
@@ -191,13 +216,15 @@ def export_arena_files(conn: sqlite3.Connection, base_dir: Path) -> dict:
     ws_op = wb.create_sheet("Open_Positions")
     ws_op.append([
         "ID", "Family", "Strategy", "Coin", "Side", "Opened_UTC",
-        "Entry_Px", "Notional_USD", "Leverage", "Stop_Px", "Target_Px", "Partial_Done",
+        "Entry_Px", "Notional_USD", "Leverage", "Stop_Px", "Target_Px",
+        "Partial_Done", "SL_Armed", "Favorable_Px",
     ])
     for r in open_rows:
         ws_op.append([
             r["sid"], r["family"], r["strategy_name"], r["coin"], r["side"], r["opened_utc"],
             r["entry_price"], r["notional_usd"], r["leverage"], r["stop_price"],
-            r["target_price"], r.get("partial_done", 0),
+            r["target_price"], r.get("partial_done", 0), r.get("sl_armed", 0),
+            r.get("favorable_price", 0),
         ])
     _style_header(ws_op)
 
@@ -209,7 +236,7 @@ def export_arena_files(conn: sqlite3.Connection, base_dir: Path) -> dict:
     _style_header(ws_tr)
 
     # Sheets 5..14: One dedicated sheet per Family (A..J)
-    for fcode, fname in FAMILY_NAMES.items():
+    for fcode, fname in family_names.items():
         ws = wb.create_sheet(fname[:31])
         ws.append(lb_headers)
         for r in [x for x in leaderboard if x["family"] == fcode]:

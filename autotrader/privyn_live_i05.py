@@ -23,6 +23,8 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from autotrader.hl_ws_price import HyperliquidPriceStream
+from autotrader.live_settings import get_active_preset
 from autotrader.arena100_strategies import (
     CORE_10_COINS,
     SPECS,
@@ -30,7 +32,7 @@ from autotrader.arena100_strategies import (
     ema_series,
     evaluate_signal,
 )
-from autotrader.local_arena100 import _post_info, fetch_closed_candles
+from autotrader.local_arena100 import _post_info, fetch_closed_candles, fetch_derivatives
 from autotrader.mcp_client import PrivynHttpMcpClient, _load_dotenv
 from autotrader.privyn_paper_suite import (
     REPORT_BOT_USERNAME,
@@ -102,6 +104,17 @@ STRATEGY_PARAMS: dict[str, dict[str, Any]] = {
         "stop_loss_pct": 1.1,
         "take_profit_pct": 1.6,
         "max_hold_seconds": 10800,
+        "exit_mode": "fixed",
+    },
+    "B05": {
+        "label": "B05 Basis Premium Fade",
+        "interval": "15m",
+        "bar_seconds": 900,
+        "coins": tuple(CORE_10_COINS),
+        "target_leverage": 10,
+        "stop_loss_pct": 1.1,
+        "take_profit_pct": 1.8,
+        "max_hold_seconds": 14400,
         "exit_mode": "fixed",
     },
 }
@@ -269,6 +282,7 @@ def _evaluate_15m_signal(
     *,
     candle_fetcher: Callable[[str, str, float], list[dict[str, Any]]] = fetch_closed_candles,
     sleep_fn: Callable[[float], None] = time.sleep,
+    deriv: dict[str, dict[str, Any]] | None = None,
 ) -> LiveSignal | None:
     """Evaluate an Arena 100 15m strategy across CORE_10_COINS."""
     specs = {s.sid: s for s in SPECS}
@@ -291,7 +305,7 @@ def _evaluate_15m_signal(
         "bars": {"5m": {}, "15m": bars_15m, "1h": {}},
         "ind": {"5m": {}, "15m": ind_15m, "1h": {}},
         "btc_gate": {"5m": (True, True), "15m": _btc_gate_from_bars(bars_15m.get("BTC")), "1h": (True, True)},
-        "deriv": {},
+        "deriv": deriv or {},
         "rs_ranks": {},
     }
     for coin in cfg["coins"]:
@@ -338,6 +352,23 @@ def evaluate_f01_signal(
 ) -> LiveSignal | None:
     """Evaluate exact Arena 100 F01 ZScore VWAP 2.0 across CORE_10_COINS."""
     return _evaluate_15m_signal("F01", now_ts, candle_fetcher=candle_fetcher, sleep_fn=sleep_fn)
+
+
+def evaluate_b05_signal(
+    now_ts: int,
+    *,
+    candle_fetcher: Callable[[str, str, float], list[dict[str, Any]]] = fetch_closed_candles,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    deriv_fetcher: Callable[[dict[str, float]], tuple[dict[str, dict[str, Any]], dict[str, float]]] = fetch_derivatives,
+) -> LiveSignal | None:
+    """Evaluate exact Arena 100 B05 Basis Premium Fade across CORE_10_COINS."""
+    try:
+        deriv, _ = deriv_fetcher({})
+    except Exception:
+        return None
+    if not deriv:
+        return None
+    return _evaluate_15m_signal("B05", now_ts, candle_fetcher=candle_fetcher, sleep_fn=sleep_fn, deriv=deriv)
 
 
 def compute_live_order_params(
@@ -426,6 +457,7 @@ class LiveI05Runner:
         wall_time: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
         poll_seconds: int = DEFAULT_POLL_SECONDS,
+        price_stream: HyperliquidPriceStream | None = None,
     ):
         self.client = client
         self.output_dir = output_dir
@@ -438,9 +470,17 @@ class LiveI05Runner:
         self.wall_time = wall_time
         self.sleep_fn = sleep_fn
         self.poll_seconds = poll_seconds
+        self.price_stream = price_stream
         self.state: dict[str, Any] = self._load_state()
         self._stop = False
         self._floor_streak = 0
+
+    def _get_live_price(self, coin: str) -> float:
+        if self.price_stream is not None:
+            ws_px = self.price_stream.get_price(coin)
+            if ws_px is not None and isfinite(ws_px) and ws_px > 0:
+                return ws_px
+        return self.mid_price_fetcher(coin)
 
     def _load_state(self) -> dict[str, Any]:
         default: dict[str, Any] = {
@@ -543,19 +583,7 @@ class LiveI05Runner:
 
         if account.positions and self.state.get("open_position") is None:
             pos = account.positions[0]
-            self.state["open_position"] = {
-                "strategy_id": "adopted",
-                "coin": pos.coin,
-                "side": pos.side,
-                "entry_px": pos.entryPx,
-                "size_usd": pos.sizeUsd,
-                "leverage": pos.leverage,
-                "opened_ts": int(self.wall_time()),
-                "max_hold_seconds": MAX_HOLD_SECONDS,
-                "exit_mode": "fixed",
-                "be_done": False,
-                "signal_id": "adopted",
-            }
+            self.state["open_position"] = self._build_adopted_position(pos, int(self.wall_time()))
         self.state["last_equity_usd"] = account.equityUsd
         self._save_state()
         return {
@@ -618,26 +646,63 @@ class LiveI05Runner:
                 f"Equity: ${account.equityUsd:.2f}"
             )
             self.state["open_position"] = None
-            self.state["last_close_ts"] = now_ts
+            is_loss = (pnl < 0) if isinstance(pnl, (int, float)) else True
+            self.state["last_close_ts"] = now_ts if is_loss else 0
             self._save_state()
             return None
 
         if active_pos is not None and tracked is None:
-            self.state["open_position"] = {
-                "strategy_id": "adopted",
-                "coin": active_pos.coin,
-                "side": active_pos.side,
-                "entry_px": active_pos.entryPx,
-                "size_usd": active_pos.sizeUsd,
-                "leverage": active_pos.leverage,
-                "opened_ts": now_ts,
-                "max_hold_seconds": MAX_HOLD_SECONDS,
-                "exit_mode": "fixed",
-                "be_done": False,
-                "signal_id": "adopted",
-            }
+            self.state["open_position"] = self._build_adopted_position(active_pos, now_ts)
             self._save_state()
         return active_pos
+
+    def _build_adopted_position(self, pos: Position, now_ts: int) -> dict[str, Any]:
+        seen = self.state.get("seen_signals") or []
+        matched_strat: str | None = None
+        matched_sig: str | None = None
+        for sig_id in reversed(seen):
+            parts = str(sig_id).split(":")
+            if len(parts) == 4:
+                strat, coin, _bar_ms, side = parts
+                if strat in STRATEGY_PARAMS and coin == pos.coin and side == pos.side:
+                    matched_strat = strat
+                    matched_sig = str(sig_id)
+                    break
+
+        if matched_strat is not None:
+            cfg = STRATEGY_PARAMS[matched_strat]
+            return {
+                "strategy_id": matched_strat,
+                "coin": pos.coin,
+                "side": pos.side,
+                "entry_px": pos.entryPx,
+                "size_usd": pos.sizeUsd,
+                "leverage": pos.leverage,
+                "opened_ts": now_ts,
+                "max_hold_seconds": int(cfg["max_hold_seconds"]),
+                "exit_mode": str(cfg["exit_mode"]),
+                "be_done": False,
+                "signal_id": matched_sig or "adopted",
+            }
+
+        fallback_max_hold = (
+            int(STRATEGY_PARAMS["J01"]["max_hold_seconds"])
+            if (pos.coin != TARGET_COIN or pos.leverage <= 10)
+            else MAX_HOLD_SECONDS
+        )
+        return {
+            "strategy_id": "adopted",
+            "coin": pos.coin,
+            "side": pos.side,
+            "entry_px": pos.entryPx,
+            "size_usd": pos.sizeUsd,
+            "leverage": pos.leverage,
+            "opened_ts": now_ts,
+            "max_hold_seconds": fallback_max_hold,
+            "exit_mode": "fixed",
+            "be_done": False,
+            "signal_id": "adopted",
+        }
 
     def _manage_i05_breakeven(self, pos: Position, account: AccountState) -> None:
         tracked = self.state.get("open_position")
@@ -655,7 +720,7 @@ class LiveI05Runner:
         if direction * (entry - stops[0]) <= 0:
             return
 
-        price = self.mid_price_fetcher(pos.coin)
+        price = self._get_live_price(pos.coin)
         if not isfinite(price) or price <= 0:
             return
         move_pct = direction * (price - entry) / entry * 100
@@ -876,11 +941,18 @@ class LiveI05Runner:
                 f"Est P/L: {pos.unrealizedPnlUsd:+.2f} USD | Equity: ${after.equityUsd:.2f}"
             )
             self.state["open_position"] = None
-            self.state["last_close_ts"] = now_ts
+            self.state["last_close_ts"] = now_ts if pos.unrealizedPnlUsd < 0 else 0
             self.state["last_equity_usd"] = after.equityUsd
             self._save_state()
             return True
         return False
+
+    def _record_activity(self, msg: str, now_ts: int | None = None) -> None:
+        ts = now_ts if now_ts is not None else int(time.time())
+        stamp = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+        feed = list(self.state.get("recent_activity") or [])
+        feed.append({"ts": stamp, "msg": msg})
+        self.state["recent_activity"] = feed[-15:]
 
     def _open_from_signal(self, sig: LiveSignal, account: AccountState, now_ts: int) -> bool:
         seen = set(self.state.get("seen_signals", []))
@@ -1011,9 +1083,22 @@ class LiveI05Runner:
         )
         return True
 
+    def _get_account_with_retry(self, retries: int = 1, delay_seconds: float = 2.0) -> AccountState:
+        attempt = 0
+        while True:
+            try:
+                return self.client.get_account()
+            except (LiveRunnerError, UncertainLiveWrite):
+                raise
+            except Exception:
+                if attempt >= retries:
+                    raise
+                attempt += 1
+                self.sleep_fn(delay_seconds)
+
     def step(self) -> None:
         now_ts = int(self.wall_time())
-        account = self.client.get_account()
+        account = self._get_account_with_retry()
         self.state["cycles"] = int(self.state.get("cycles", 0)) + 1
         self.state["last_equity_usd"] = account.equityUsd
         self.state["last_poll_utc"] = utc_iso(now_ts)
@@ -1047,73 +1132,151 @@ class LiveI05Runner:
         self._floor_streak = 0
         self.state["floor_alerted"] = False
 
+        # Load active preset dynamically from config/live_settings.json
+        preset_id, preset = get_active_preset()
+        active_strats = set(preset.get("strategies") or ["I05", "J01", "F01"])
+        cooldown_sec = int(preset.get("cooldown_seconds", COOLDOWN_SECONDS))
+        self.state["active_preset"] = preset_id
+        self.state["strategy"] = "+".join(preset.get("strategies") or ["I05", "J01", "F01"])
+
         # Cooldown check
         last_close = int(self.state.get("last_close_ts", 0))
-        if last_close > 0 and (now_ts - last_close) < COOLDOWN_SECONDS:
+        if last_close > 0 and (now_ts - last_close) < cooldown_sec:
+            rem_min = max(1, (cooldown_sec - (now_ts - last_close)) // 60)
+            self._record_activity(f"Cooldown active ({rem_min}m left) | Eq ${account.equityUsd:.2f}", now_ts)
             self._save_state()
             return
 
+        did_scan = False
         # 1) Check I05 on 5m bar close
         slot_5m = now_ts // BAR_SECONDS
         if slot_5m != int(self.state.get("last_5m_slot", 0)):
             self.state["last_5m_slot"] = slot_5m
-            if (now_ts - slot_5m * BAR_SECONDS) <= SIGNAL_WINDOW_SECONDS:
+            if "I05" in active_strats and (now_ts - slot_5m * BAR_SECONDS) <= SIGNAL_WINDOW_SECONDS:
+                did_scan = True
                 sig_i05 = evaluate_i05_signal(now_ts, candle_fetcher=self.candle_fetcher)
-                if sig_i05 is not None and self._open_from_signal(sig_i05, account, now_ts):
-                    self._save_state()
-                    return
+                if sig_i05 is not None:
+                    self._record_activity(f"SIGNAL I05: {sig_i05.coin} {sig_i05.side.upper()} -> opening", now_ts)
+                    if self._open_from_signal(sig_i05, account, now_ts):
+                        self._save_state()
+                        return
+                else:
+                    self._record_activity("Scan I05 (BTC 5m) -> no signal", now_ts)
 
         # 2) Check J01 then F01 on 15m bar close (only if still 0 open positions)
         slot_15m = now_ts // BAR_SECONDS_15M
         if slot_15m != int(self.state.get("last_15m_slot", 0)):
             self.state["last_15m_slot"] = slot_15m
             if (now_ts - slot_15m * BAR_SECONDS_15M) <= SIGNAL_WINDOW_SECONDS:
-                sig_j01 = evaluate_j01_signal(
-                    now_ts,
-                    candle_fetcher=self.candle_fetcher,
-                    sleep_fn=self.sleep_fn,
-                )
-                if sig_j01 is not None and self._open_from_signal(sig_j01, account, now_ts):
-                    self._save_state()
-                    return
-                sig_f01 = evaluate_f01_signal(
-                    now_ts,
-                    candle_fetcher=self.candle_fetcher,
-                    sleep_fn=self.sleep_fn,
-                )
-                if sig_f01 is not None:
-                    self._open_from_signal(sig_f01, account, now_ts)
+                if "J01" in active_strats:
+                    did_scan = True
+                    sig_j01 = evaluate_j01_signal(
+                        now_ts,
+                        candle_fetcher=self.candle_fetcher,
+                        sleep_fn=self.sleep_fn,
+                    )
+                    if sig_j01 is not None:
+                        self._record_activity(f"SIGNAL J01: {sig_j01.coin} {sig_j01.side.upper()} -> opening", now_ts)
+                        if self._open_from_signal(sig_j01, account, now_ts):
+                            self._save_state()
+                            return
+                    else:
+                        self._record_activity("Scan J01 (10 coins 15m) -> no signal", now_ts)
+                if "F01" in active_strats:
+                    did_scan = True
+                    sig_f01 = evaluate_f01_signal(
+                        now_ts,
+                        candle_fetcher=self.candle_fetcher,
+                        sleep_fn=self.sleep_fn,
+                    )
+                    if sig_f01 is not None:
+                        self._record_activity(f"SIGNAL F01: {sig_f01.coin} {sig_f01.side.upper()} -> opening", now_ts)
+                        if self._open_from_signal(sig_f01, account, now_ts):
+                            self._save_state()
+                            return
+                    else:
+                        self._record_activity("Scan F01 (10 coins 15m) -> no signal", now_ts)
+                if "B05" in active_strats:
+                    did_scan = True
+                    sig_b05 = evaluate_b05_signal(
+                        now_ts,
+                        candle_fetcher=self.candle_fetcher,
+                        sleep_fn=self.sleep_fn,
+                    )
+                    if sig_b05 is not None:
+                        self._record_activity(f"SIGNAL B05: {sig_b05.coin} {sig_b05.side.upper()} -> opening", now_ts)
+                        self._open_from_signal(sig_b05, account, now_ts)
+                    else:
+                        self._record_activity("Scan B05 (10 coins 15m basis) -> no signal", now_ts)
+
+        if not did_scan:
+            self._record_activity(
+                f"Poll #{self.state['cycles']} | Eq ${account.equityUsd:.2f} | FLAT (waiting next bar)",
+                now_ts,
+            )
 
         self._save_state()
+
+    def _wait_next_cycle(self) -> None:
+        tracked = self.state.get("open_position")
+        if (
+            self.price_stream is not None
+            and isinstance(tracked, dict)
+            and tracked.get("strategy_id") == "I05"
+            and not tracked.get("i05_stop_requested")
+        ):
+            coin = str(tracked.get("coin") or "")
+            side = str(tracked.get("side") or "")
+            entry = float(tracked.get("entry_px") or 0.0)
+            if coin and side in ("long", "short") and isfinite(entry) and entry > 0:
+                trigger_pct = float(STRATEGY_PARAMS["I05"]["breakeven_trigger_pct"])
+                target_px = entry * (1.0 + trigger_pct / 100.0) if side == "long" else entry * (1.0 - trigger_pct / 100.0)
+                self.price_stream.wait_for_trigger(coin, side, target_px, timeout=float(self.poll_seconds))
+                return
+        self.sleep_fn(self.poll_seconds)
 
     def run_forever(self) -> None:
         def _handle_stop(_signum: int, _frame: Any) -> None:
             self._stop = True
+            if self.price_stream is not None:
+                self.price_stream.stop()
 
         signal.signal(signal.SIGTERM, _handle_stop)
         signal.signal(signal.SIGINT, _handle_stop)
+
+        owns_stream = False
+        if self.price_stream is None:
+            self.price_stream = HyperliquidPriceStream()
+            owns_stream = True
+        self.price_stream.start()
 
         info = self.preflight()
         self._notify(
             f"[LIVE 💰 {EXPECTED_AGENT_NAME} | {STRATEGY_ID}] STARTED\n"
             f"Equity: ${info['equity_usd']:.2f} | Margin 80% | 1 pos max\n"
-            f"• I05 (BTC 5m): ~${info['planned_size_usd']:.2f} ({info['planned_leverage']}x) SL 0.9%/TP 1.4%, breakeven at +0.6%\n"
+            f"• I05 (BTC 5m): ~${info['planned_size_usd']:.2f} ({info['planned_leverage']}x) SL 0.9%/TP 1.4%, breakeven at +0.6% (WS)\n"
             f"• J01 (10 coins 15m): ~${info['j01_planned_size_usd']:.2f} ({info['j01_planned_leverage']}x) initial SL 1.3%/TP 2.2%, adaptive protection\n"
             f"• F01 (10 coins 15m): ~${info['f01_planned_size_usd']:.2f} ({info['f01_planned_leverage']}x) SL 1.1%/TP 1.6%"
         )
-        while not self._stop:
-            try:
-                self.step()
-            except UncertainLiveWrite:
-                self.sleep_fn(max(self.poll_seconds, 30))
-                continue
-            except LiveRunnerError as exc:
-                self._append_csv(event="error", status="stopped", reason=str(exc)[:200])
-                self._notify(f"[LIVE 💰 {EXPECTED_AGENT_NAME} | {STRATEGY_ID}] STOPPED: {exc}")
-                raise
-            except Exception as exc:
-                self._append_csv(event="error", status="transient", reason=type(exc).__name__)
-            self.sleep_fn(self.poll_seconds)
+        try:
+            while not self._stop:
+                try:
+                    self.step()
+                except UncertainLiveWrite:
+                    self.sleep_fn(max(self.poll_seconds, 30))
+                    continue
+                except LiveRunnerError as exc:
+                    self._append_csv(event="error", status="stopped", reason=str(exc)[:200])
+                    self._notify(f"[LIVE 💰 {EXPECTED_AGENT_NAME} | {STRATEGY_ID}] STOPPED: {exc}")
+                    raise
+                except Exception as exc:
+                    msg = " ".join(str(exc).split())
+                    detail = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+                    self._append_csv(event="error", status="transient", reason=detail[:240])
+                self._wait_next_cycle()
+        finally:
+            if owns_stream and self.price_stream is not None:
+                self.price_stream.stop()
 
 
 def _build_runtime() -> tuple[LockedLiveMcpClient, TelegramGateway | None]:

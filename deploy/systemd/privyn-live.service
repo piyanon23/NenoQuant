@@ -1,0 +1,18 @@
+[Unit]
+Description=Privyn Live Trading Bot (I05 + J01 + F01)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__APP_DIR__/.venv/bin/python -B -u -m autotrader.privyn_live_i05 --run
+Restart=always
+RestartSec=10
+StandardOutput=append:__APP_DIR__/logs/privyn_live_i05/runner.log
+StandardError=append:__APP_DIR__/logs/privyn_live_i05/runner.log
+
+[Install]
+WantedBy=multi-user.target

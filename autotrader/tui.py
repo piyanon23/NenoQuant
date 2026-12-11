@@ -1,1280 +1,857 @@
-"""Interactive Rich Terminal UI (TUI) & Settings Setup for Privyn Auto-Trader.
+"""Interactive Terminal UI (TUI) for privyn-trad.
 
-Launch with:
-    python3 -m autotrader
+Arrow-key navigable monitor, strategy preset switcher, parameter editor & MCP configurator:
+  - Tab / 1-3 : Switch tabs ([1] Monitor, [2] Presets & Params, [3] MCP Settings)
+  - ↑ / ↓     : Move selection cursor
+  - ← / →     : Adjust numeric/toggle parameters (or switch tabs on Monitor)
+  - Enter     : Activate selected preset / toggle option / edit MCP text field
+  - Esc       : Cancel inline edit
+  - q         : Quit
+
+Usage:
     python3 -m autotrader.tui
-    python3 -m autotrader.tui --snapshot   # print dashboard once and exit
+    python3 -m autotrader.tui --once
+    python3 -m autotrader.tui --list-presets
+    python3 -m autotrader.tui --set-preset live_combo_v1
 """
+
 from __future__ import annotations
 
 import argparse
+import csv
+import json
 import os
 import select
-import shutil
+import sqlite3
+import subprocess
 import sys
 import termios
 import time
 import tty
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-import yaml
 from rich import box
-from rich.columns import Columns
 from rich.console import Console
+from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
-from rich.prompt import Confirm, FloatPrompt, IntPrompt, Prompt
 from rich.table import Table
 from rich.text import Text
 
-from autotrader.hyperliquid_client import HyperliquidDirectClient
-from autotrader.mcp_client import _load_dotenv
-from autotrader.mm_paper import MarketMakerConfig, recent_fills, run_market_maker
-from autotrader.notifier import send_telegram
-from autotrader.paper_broker import PaperPortfolio
-from autotrader.runner import _build_mock_client, run_cycle
-from autotrader.schemas import AutotraderConfig, RegimeSnapshot, load_config
-from autotrader.storage import DecisionStore
+from autotrader.live_settings import (
+    SETTINGS_PATH,
+    ensure_settings_file,
+    get_active_preset,
+    get_mcp_config,
+    load_settings,
+    set_active_preset,
+    update_mcp_field,
+    update_preset_field,
+)
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG_PATH = REPO_ROOT / "autotrader" / "config.yaml"
-DEFAULT_ENV_PATH = REPO_ROOT / ".env"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+LIVE_DIR = PROJECT_ROOT / "logs" / "privyn_live_i05"
+LIVE_STATE_PATH = LIVE_DIR / "state.json"
+LIVE_TRADES_PATH = LIVE_DIR / "trades.csv"
+ARENA_DB_PATH = PROJECT_ROOT / "logs" / "local_arena100" / "arena100.db"
 
-LLM_PRESETS: dict[str, tuple[str, str, str]] = {
-    "codex_cli": ("gpt-6.2-sol", "gpt-6.2-sol", ""),
-    "openai": ("gpt-4o-mini", "gpt-4o", "OPENAI_API_KEY"),
-    "google_genai": ("gemini-2.5-flash", "gemini-2.5-pro", "GEMINI_API_KEY"),
-    "anthropic": ("claude-3-5-haiku-latest", "claude-sonnet-4-20250514", "ANTHROPIC_API_KEY"),
-    "deepseek": ("deepseek-chat", "deepseek-reasoner", "DEEPSEEK_API_KEY"),
-    "ollama": ("qwen2.5:14b", "qwen2.5:32b", ""),
-}
+BKK_TZ = timezone(timedelta(hours=7))
 
-RISK_PRESETS: dict[str, dict[str, Any]] = {
-    "conservative": {
-        "rule_min_score": 78.0,
-        "risk": {
-            "profile": "conservative",
-            "max_leverage_cap": 5,
-            "margin_allocation_pct": 0.20,
-            "max_open_positions": 2,
-            "min_confidence": 0.75,
-            "min_rr_ratio": 2.5,
-            "breakeven_trigger_roe_pct": 20.0,
-        },
-        "screener": {
-            "whitelist_coins": ["BTC", "ETH", "SOL", "HYPE", "XRP"],
-            "min_volume_24h_usdm": 30.0,
-            "min_screener_score": 70.0,
-        },
-    },
-    "balanced": {
-        "rule_min_score": 74.0,
-        "risk": {
-            "profile": "balanced",
-            "max_leverage_cap": 10,
-            "margin_allocation_pct": 0.25,
-            "max_open_positions": 2,
-            "min_confidence": 0.70,
-            "min_rr_ratio": 2.2,
-            "breakeven_trigger_roe_pct": 25.0,
-        },
-        "screener": {
-            "whitelist_coins": ["BTC", "ETH", "SOL", "HYPE", "DOGE", "XRP", "SUI", "AVAX", "LINK", "NEAR"],
-            "min_volume_24h_usdm": 10.0,
-            "min_screener_score": 62.0,
-        },
-    },
-    "aggressive": {
-        "rule_min_score": 70.0,
-        "risk": {
-            "profile": "aggressive",
-            "max_leverage_cap": 40,
-            "margin_allocation_pct": 0.88,
-            "max_open_positions": 1,
-            "min_confidence": 0.72,
-            "min_rr_ratio": 2.5,
-            "breakeven_trigger_roe_pct": 30.0,
-        },
-        "screener": {
-            "whitelist_coins": [],
-            "min_volume_24h_usdm": 5.0,
-            "min_screener_score": 60.0,
-        },
-    },
-}
+WATCHED_PROCESSES = [
+    ("LIVE", "autotrader.privyn_live_i05"),
+    ("ARENA", "autotrader.local_arena100"),
+    ("TG", "autotrader.telegram_hourly_daemon"),
+]
 
-I18N: dict[str, dict[str, str]] = {
-    "en": {
-        "panel_risk": "Risk & Sizing",
-        "panel_brain": "Brain & Screener",
-        "panel_status": "Status & Stats",
-        "panel_control": "Control Center",
-        "recent_title": "Recent Decisions (last {limit})",
-        "no_records": "No records yet. Run a Dry-Run cycle first.",
-        "col_time": "Time (UTC)",
-        "col_mode": "Mode",
-        "col_coin": "Coin",
-        "col_action": "Action",
-        "col_conf": "Conf",
-        "col_status": "Status",
-        "col_reason": "Reason",
-        "m1": "Run 1 Cycle (Offline Mock Dry-Run Demo)",
-        "m2": "Run 1 Cycle (Hyperliquid Live Market — Paper $100 Dry-Run)",
-        "m3": "Run 1 Cycle (Privyn MCP Live Data)",
-        "m4": "View Recent Decisions & Performance Stats",
-        "m5": "Setup / Edit Settings (config.yaml)",
-        "m6": "Setup API Keys & Connections (.env)",
-        "m7": "Send Test Telegram Alert",
-        "m8": "Run Hyperliquid Backtest Arena (1h / 60d)",
-        "ml": "Switch Language (Current: EN -> TH)",
-        "m0": "Exit",
-        "choose_action": "Choose action",
-        "press_enter": "\nPress Enter to continue",
-        "goodbye": "Goodbye.",
-        "settings_title": "Setup & Settings (config.yaml)",
-        "s1": "Mode, Engine & Schedule (Dry-Run / Live / rule_only / Interval)",
-        "s2": "Risk Profile & Sizing (Balanced / Aggressive / Custom)",
-        "s3": "LLM & Multi-Agent Debate (Provider / Models / Rounds)",
-        "s4": "Screener Thresholds (Volume / Min Score / Top-N)",
-        "s0": "Back to Main Menu",
-        "select_cat": "Select category",
-        "saved": "Saved settings to",
-        "env_title": "API Keys & Connections (.env)",
-        "env_back": "Back",
-        "tg_ok": "Telegram test alert sent!",
-        "tg_fail": "Failed to send Telegram alert. Check TELEGRAM_BOT_TOKEN in .env.",
-    },
-    "th": {
-        "panel_risk": "ความเสี่ยง & ขนาดไม้ (Risk & Sizing)",
-        "panel_brain": "สมอง AI & ตัวสแกน (Brain & Screener)",
-        "panel_status": "สถานะ & สถิติ (Status & Stats)",
-        "panel_control": "ศูนย์ควบคุม (Control Center)",
-        "recent_title": "ประวัติการตัดสินใจล่าสุด ({limit} รายการ)",
-        "no_records": "ยังไม่มีประวัติ ลองกดรัน Dry-Run ดูก่อนครับ",
-        "col_time": "เวลา (UTC)",
-        "col_mode": "โหมด",
-        "col_coin": "เหรียญ",
-        "col_action": "สัญญาณ",
-        "col_conf": "มั่นใจ",
-        "col_status": "สถานะ",
-        "col_reason": "เหตุผล",
-        "m1": "รันทดสอบ 1 รอบ (ข้อมูลจำลอง Offline Mock Dry-Run)",
-        "m2": "รันทดสอบ 1 รอบ (กราฟสด Hyperliquid — พอร์ตจำลอง $100)",
-        "m3": "รัน 1 รอบ (ดึงข้อมูลจริงจาก Privyn MCP)",
-        "m4": "ดูประวัติการตัดสินใจ & สถิติรวม",
-        "m5": "ตั้งค่าระบบ (config.yaml — โหมด / ความเสี่ยง / LLM)",
-        "m6": "ตั้งค่า API Keys & การเชื่อมต่อ (.env)",
-        "m7": "ส่งข้อความทดสอบเข้า Telegram",
-        "m8": "รัน Backtest เทียบ 5 กลยุทธ์ (Hyperliquid 1h / 60 วัน)",
-        "ml": "เปลี่ยนภาษา / Switch Language (ตอนนี้: TH -> EN)",
-        "m0": "ออกจากโปรแกรม",
-        "choose_action": "เลือกเมนู",
-        "press_enter": "\nกด Enter เพื่อกลับหน้าหลัก",
-        "goodbye": "ออกจากระบบเรียบร้อยครับ",
-        "settings_title": "ตั้งค่าระบบ (config.yaml)",
-        "s1": "โหมดการทำงาน & ความถี่ (Dry-Run / Live / rule_only / รอบเวลา)",
-        "s2": "ระดับความเสี่ยง & ขนาดไม้ (Balanced / Aggressive / Custom)",
-        "s3": "ตั้งค่า LLM & Multi-Agent (Provider / โมเดล / รอบโต้แย้ง)",
-        "s4": "เกณฑ์สแกนเหรียญ (Volume ขั้นต่ำ / คะแนนขั้นต่ำ / จำนวนส่ง LLM)",
-        "s0": "กลับหน้าหลัก",
-        "select_cat": "เลือกหมวดที่ต้องการแก้ไข",
-        "saved": "บันทึกการตั้งค่าลงไฟล์แล้ว:",
-        "env_title": "ตั้งค่า API Keys & การเชื่อมต่อ (.env)",
-        "env_back": "ย้อนกลับ",
-        "tg_ok": "ส่งข้อความทดสอบเข้า Telegram สำเร็จแล้ว!",
-        "tg_fail": "ส่ง Telegram ไม่สำเร็จ กรุณาตรวจ TELEGRAM_BOT_TOKEN ใน .env",
-    },
-}
+HIGHLIGHT_SIDS = ("I05", "J01", "F01", "B05", "SL01", "SL03", "SL05")
+TABS = ("8-Bit Live", "Arena", "Presets & Params", "MCP Settings")
+ALL_LIVE_STRATS = ("I05", "J01", "F01", "B05")
+MCP_FIELDS = (
+    ("url", "MCP Endpoint URL"),
+    ("agent_name", "Privyn Agent Name"),
+    ("mode", "Account Mode (real / paper)"),
+    ("token_source", "Token Source (vault:... or env:...)"),
+)
 
 
-def _tr(config: AutotraderConfig, key: str, **kwargs: Any) -> str:
-    lang = config.language if config.language in I18N else "en"
-    template = I18N[lang].get(key, I18N["en"].get(key, key))
-    return template.format(**kwargs) if kwargs else template
-
-
-# ---------------------------------------------------------------------------
-# Arrow-Key (↑ / ↓ + Enter) Selector (Zero Extra Dependencies)
-# ---------------------------------------------------------------------------
-
-def _read_key() -> str:
-    """Read a single keypress in raw terminal mode (supports ↑, ↓, Enter, Esc)."""
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
+def _fmt_bkk(iso_str: str | None) -> str:
+    if not iso_str:
+        return "-"
     try:
-        tty.setraw(fd)
-        ch = os.read(fd, 1).decode("utf-8", errors="ignore")
-        if ch == "\x03":
-            raise KeyboardInterrupt
-        if ch in ("\r", "\n"):
-            return "ENTER"
-        if ch == "\x1b":
-            # Check for ANSI escape sequence (e.g. \x1b[A / \x1b[B or \x1bOA / \x1bOB)
-            ready, _, _ = select.select([fd], [], [], 0.04)
-            if not ready:
-                return "ESC"
-            seq = os.read(fd, 2).decode("utf-8", errors="ignore")
-            if seq in ("[A", "OA"):
-                return "UP"
-            if seq in ("[B", "OB"):
-                return "DOWN"
-            return "ESC"
-        if ch in ("k", "K"):
-            return "UP"
-        if ch in ("j", "J"):
-            return "DOWN"
-        if ch in ("q", "Q"):
-            return "ESC"
-        return ch
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        return dt.astimezone(BKK_TZ).strftime("%m-%d %H:%M")
+    except Exception:
+        return str(iso_str)[:16]
 
 
-def _is_separator(val: str) -> bool:
-    return val.startswith("__SEP__")
+def _age_str(iso_str: str | None) -> str:
+    if not iso_str:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        sec = max(0, int((datetime.now(timezone.utc) - dt).total_seconds()))
+        if sec < 60:
+            return f"{sec}s ago"
+        if sec < 3600:
+            return f"{sec // 60}m ago"
+        return f"{sec // 3600}h {(sec % 3600) // 60}m ago"
+    except Exception:
+        return "-"
 
 
-def _render_arrow_panel(
-    title: str,
-    options: list[tuple[str, str]],
-    selected_idx: int,
-    *,
-    border_style: str = "cyan",
-    hint: str = "↑/↓ เลื่อน   Enter เลือก   Esc/q กลับ",
-) -> Panel:
-    lines: list[str] = []
-    for idx, (val, label) in enumerate(options):
-        if _is_separator(val):
-            if lines:
-                lines.append("")
-            lines.append(f"[bold dim]{label}[/]")
-        elif idx == selected_idx:
-            lines.append(f"[bold black on cyan] ❯ {label} [/]")
+def check_processes() -> list[tuple[str, bool]]:
+    try:
+        out = subprocess.check_output(["ps", "-ax", "-o", "command="], text=True, timeout=2)
+    except Exception:
+        out = ""
+    lines = out.splitlines()
+    return [
+        (label, any(pattern in line and "grep" not in line for line in lines))
+        for label, pattern in WATCHED_PROCESSES
+    ]
+
+
+def load_live_state() -> dict[str, Any]:
+    if not LIVE_STATE_PATH.exists():
+        return {}
+    try:
+        return json.loads(LIVE_STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def load_live_events(limit: int = 8) -> list[dict[str, str]]:
+    if not LIVE_TRADES_PATH.exists():
+        return []
+    try:
+        with LIVE_TRADES_PATH.open("r", encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+        return rows[-limit:][::-1]
+    except Exception:
+        return []
+
+
+def load_arena_snapshot() -> dict[str, Any]:
+    if not ARENA_DB_PATH.exists():
+        return {"rows": [], "open_count": 0, "total_trades": 0}
+    try:
+        conn = sqlite3.connect(f"file:{ARENA_DB_PATH}?mode=ro", uri=True, timeout=1.5)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+
+        trade_stats: dict[str, tuple[int, int, float]] = {}
+        for r in cur.execute(
+            """
+            SELECT sid,
+                   COUNT(*) AS n,
+                   SUM(CASE WHEN net_pnl_usd > 0 THEN 1 ELSE 0 END) AS wins,
+                   COALESCE(SUM(net_pnl_usd), 0.0) AS net_pnl
+            FROM trades
+            GROUP BY sid
+            """
+        ):
+            trade_stats[r["sid"]] = (int(r["n"]), int(r["wins"] or 0), float(r["net_pnl"]))
+
+        open_by_sid: dict[str, int] = {}
+        total_open = 0
+        for r in cur.execute("SELECT sid, COUNT(*) AS n FROM open_positions GROUP BY sid"):
+            cnt = int(r["n"])
+            open_by_sid[r["sid"]] = cnt
+            total_open += cnt
+
+        total_trades = int(cur.execute("SELECT COUNT(*) FROM trades").fetchone()[0])
+
+        all_strats = [
+            dict(r)
+            for r in cur.execute(
+                "SELECT sid, name, balance_usd FROM strategies ORDER BY balance_usd DESC"
+            )
+        ]
+        conn.close()
+
+        by_sid = {s["sid"]: s for s in all_strats}
+        selected_sids: list[str] = []
+        for sid in HIGHLIGHT_SIDS:
+            if sid in by_sid:
+                selected_sids.append(sid)
+        for s in all_strats[:5]:
+            if s["sid"] not in selected_sids:
+                selected_sids.append(s["sid"])
+
+        rows = []
+        for sid in selected_sids:
+            s = by_sid[sid]
+            n, wins, net_pnl = trade_stats.get(sid, (0, 0, 0.0))
+            win_pct = (wins / n * 100.0) if n > 0 else 0.0
+            rows.append(
+                {
+                    "sid": sid,
+                    "name": s["name"],
+                    "balance": float(s["balance_usd"]),
+                    "net_pnl": net_pnl,
+                    "trades": n,
+                    "wins": wins,
+                    "win_pct": win_pct,
+                    "open": open_by_sid.get(sid, 0),
+                    "is_live": sid in ALL_LIVE_STRATS,
+                }
+            )
+        return {"rows": rows, "open_count": total_open, "total_trades": total_trades}
+    except Exception as exc:
+        return {"rows": [], "open_count": 0, "total_trades": 0, "error": str(exc)}
+
+
+def build_header(procs: list[tuple[str, bool]], active_tab: int) -> Panel:
+    now_bkk = datetime.now(BKK_TZ).strftime("%H:%M:%S ICT")
+    line = Text()
+    line.append("PRIVYN-TRAD ", style="bold cyan")
+    for idx, tab_name in enumerate(TABS):
+        if idx == active_tab:
+            line.append(f" [{idx+1}] {tab_name} ", style="bold black on cyan")
         else:
-            lines.append(f"   [white]{label}[/]")
-    lines.append("")
-    lines.append(f"[dim]{hint}[/]")
+            line.append(f" [{idx+1}] {tab_name} ", style="dim")
+        line.append(" ")
+    line.append(" | ", style="dim")
+    for label, alive in procs:
+        if alive:
+            line.append(f" ● {label} ", style="bold black on green")
+        else:
+            line.append(f" ○ {label} ", style="bold white on red")
+        line.append(" ")
+    line.append(f" {now_bkk}", style="dim")
+    return Panel(line, box=box.ROUNDED, border_style="cyan", padding=(0, 1))
+
+
+def build_live_panel(state: dict[str, Any]) -> Panel:
+    preset_id, preset = get_active_preset()
+    mcp = get_mcp_config()
+    preset_strats = "+".join(preset.get("strategies") or list(ALL_LIVE_STRATS))
+    margin_pct = int(round(float(preset.get("margin_fraction", 0.80)) * 100))
+    cd_min = int(round(float(preset.get("cooldown_seconds", 900)) / 60))
+    cd_mode = "loss-only" if preset.get("cooldown_loss_only", True) else "always"
+
+    grid = Table.grid(expand=True, padding=(0, 1))
+    grid.add_column(style="dim", width=12)
+    grid.add_column()
+
+    eq = state.get("last_equity_usd")
+    eq_str = f"${eq:,.2f}" if isinstance(eq, (int, float)) else "-"
+    cycles = state.get("cycles", 0)
+    poll_iso = state.get("last_poll_utc")
+    pos = state.get("open_position")
+
+    grid.add_row("Equity:", Text(eq_str, style="bold green"))
+    grid.add_row("Preset:", Text(f"{preset_id} ({preset_strats})", style="bold cyan"))
+    grid.add_row("Risk:", Text(f"Margin {margin_pct}% | CD {cd_min}m ({cd_mode})"))
+    grid.add_row("MCP:", Text(f"{mcp.get('agent_name')} [{mcp.get('mode')}]", style="dim"))
+    grid.add_row("Last Poll:", Text(f"{_fmt_bkk(poll_iso)} ({_age_str(poll_iso)}) | #{cycles:,}"))
+
+    grid.add_row("", "")
+    if isinstance(pos, dict) and pos:
+        coin = pos.get("coin", "?")
+        side = str(pos.get("side", "?")).upper()
+        side_style = "bold green" if side == "LONG" else "bold red"
+        lev = pos.get("leverage", "?")
+        size_usd = pos.get("size_usd")
+        entry_px = pos.get("entry_px")
+        grid.add_row("Position:", Text(f"{coin} {side} ({lev}x)", style=side_style))
+        if isinstance(size_usd, (int, float)) and isinstance(entry_px, (int, float)):
+            grid.add_row("Size/Entry:", Text(f"${size_usd:,.2f} @ ${entry_px:,.4f}"))
+    else:
+        grid.add_row("Position:", Text(f"FLAT — Scanning {preset_strats}", style="bold yellow"))
+
     return Panel(
-        "\n".join(lines),
-        title=title,
-        border_style=border_style,
+        grid,
+        title=f"[bold green]Real Money ({mcp.get('agent_name')})[/bold green]",
+        border_style="green",
         box=box.ROUNDED,
-        padding=(0, 2),
     )
 
 
-def arrow_select(
-    console: Console,
-    title: str,
-    options: list[tuple[str, str]],
-    *,
-    default_value: str | None = None,
-    border_style: str = "cyan",
-    hint: str = "↑/↓ Move   Enter Select   Esc/q Back",
-) -> str:
-    """Interactive ↑/↓ + Enter selector supporting visual section separators."""
-    selectable = [i for i, (val, _) in enumerate(options) if not _is_separator(val)]
-    if not selectable:
-        return ""
-    pos = 0
-    if default_value is not None:
-        for s_pos, opt_idx in enumerate(selectable):
-            if options[opt_idx][0] == default_value:
-                pos = s_pos
-                break
+def build_events_panel(events: list[dict[str, str]], state: dict[str, Any] | None = None) -> Panel:
+    tbl = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
+    tbl.add_column("Time", style="dim", width=11)
+    tbl.add_column("Type", width=8)
+    tbl.add_column("Detail", overflow="fold")
 
-    if not sys.stdin.isatty():
-        choices = [options[i][0] for i in selectable]
-        return Prompt.ask(title, choices=choices, default=options[selectable[pos]][0])
+    combined: list[tuple[str, str, str, str]] = []
+    for item in (state or {}).get("recent_activity") or []:
+        ts = str(item.get("ts") or "")
+        msg = str(item.get("msg") or "")
+        tag = "SIGNAL" if "SIGNAL" in msg else ("SCAN" if "Scan " in msg else "LIVE")
+        style = "bold green" if tag == "SIGNAL" else ("cyan" if tag == "SCAN" else "dim white")
+        combined.append((ts, tag, style, msg))
 
-    with Live(
-        _render_arrow_panel(title, options, selectable[pos], border_style=border_style, hint=hint),
-        console=console,
-        auto_refresh=False,
-        transient=False,
-    ) as live:
-        while True:
-            try:
-                key = _read_key()
-            except KeyboardInterrupt:
-                return options[selectable[-1]][0]
-            if key == "UP":
-                pos = (pos - 1) % len(selectable)
-                live.update(
-                    _render_arrow_panel(title, options, selectable[pos], border_style=border_style, hint=hint),
-                    refresh=True,
-                )
-            elif key == "DOWN":
-                pos = (pos + 1) % len(selectable)
-                live.update(
-                    _render_arrow_panel(title, options, selectable[pos], border_style=border_style, hint=hint),
-                    refresh=True,
-                )
-            elif key == "ENTER":
-                return options[selectable[pos]][0]
-            elif key == "ESC":
-                return options[selectable[-1]][0]
+    for ev in events:
+        ts = str(ev.get("timestamp_utc") or "")
+        etype = (ev.get("event") or "").strip().upper() or "EVENT"
+        style = {
+            "OPEN": "bold cyan",
+            "CLOSE": "bold green",
+            "PROTECT": "blue",
+            "ERROR": "yellow",
+        }.get(etype, "white")
+        coin = ev.get("coin") or ""
+        side = ev.get("side") or ""
+        eq = ev.get("equity_usd") or ""
+        reason = (ev.get("reason") or ev.get("status") or "").strip()
+        parts = [p for p in [f"{coin} {side}".strip(), f"Eq ${eq}" if eq else "", reason] if p]
+        detail = " | ".join(parts)
+        if len(detail) > 64:
+            detail = detail[:61] + "..."
+        combined.append((ts, etype, style, detail))
 
+    combined.sort(key=lambda x: x[0], reverse=True)
+    for ts, tag, style, detail in combined[:10]:
+        tbl.add_row(_fmt_bkk(ts), Text(tag, style=style), detail)
 
-# ---------------------------------------------------------------------------
-# Persistence Helpers (config.yaml & .env)
-# ---------------------------------------------------------------------------
-
-def save_config(config: AutotraderConfig, path: Path = DEFAULT_CONFIG_PATH) -> None:
-    """Validate and persist `AutotraderConfig` cleanly to YAML."""
-    validated = AutotraderConfig.model_validate(config.model_dump())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    header = (
-        "# Privyn Hybrid Crypto Auto-Trader Configuration\n"
-        "# Edited via `python3 -m autotrader` interactive TUI.\n\n"
-    )
-    dumped = yaml.safe_dump(
-        validated.model_dump(mode="json"),
-        sort_keys=False,
-        allow_unicode=True,
-    )
-    path.write_text(header + dumped, encoding="utf-8")
-
-
-def upsert_env_key(key: str, value: str, env_path: Path = DEFAULT_ENV_PATH) -> None:
-    """Update or append a single KEY=VALUE entry in `.env` without touching other keys."""
-    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-    new_lines: list[str] = []
-    updated = False
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            existing_key = stripped.split("=", 1)[0].strip()
-            if existing_key == key:
-                new_lines.append(f"{key}={value}")
-                updated = True
-                continue
-        new_lines.append(line)
-    if not updated:
-        new_lines.append(f"{key}={value}")
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-
-
-def get_env_status(env_path: Path = DEFAULT_ENV_PATH) -> dict[str, bool]:
-    """Return presence flags for required/optional `.env` keys (never exposes values)."""
-    dotenv = _load_dotenv(env_path)
-    keys = [
-        "PRIVYN_MCP_URL",
-        "PRIVYN_MCP_TOKEN",
-        "TELEGRAM_BOT_TOKEN",
-        "TELEGRAM_CHAT_ID",
-        "OPENAI_API_KEY",
-        "GEMINI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "DEEPSEEK_API_KEY",
-    ]
-    return {k: bool(os.environ.get(k) or dotenv.get(k)) for k in keys}
-
-
-def apply_risk_preset(config: AutotraderConfig, preset_name: str) -> AutotraderConfig:
-    """Return a copy of `config` updated with a full trading mode preset (risk + coin scope)."""
-    if preset_name not in RISK_PRESETS:
-        raise ValueError(f"Unknown risk preset: {preset_name}")
-    preset = RISK_PRESETS[preset_name]
-    data = config.model_dump()
-    data["rule_min_score"] = preset["rule_min_score"]
-    data["risk"].update(preset["risk"])
-    data["screener"].update(preset["screener"])
-    return AutotraderConfig.model_validate(data)
-
-
-# ---------------------------------------------------------------------------
-# Rendering Helpers
-# ---------------------------------------------------------------------------
-
-def _badge(ok: bool, yes_label: str = "SET", no_label: str = "MISSING") -> str:
-    return f"[bold green]✓ {yes_label}[/]" if ok else f"[yellow]✗ {no_label}[/]"
-
-
-def render_dashboard(
-    console: Console,
-    config: AutotraderConfig,
-    store: DecisionStore,
-    *,
-    env_path: Path = DEFAULT_ENV_PATH,
-    clear: bool = False,
-) -> None:
-    """Render a sleek, responsive Rich trading dashboard (fits 80+ col terminals)."""
-    if clear:
-        console.clear()
-
-    paper_summary = PaperPortfolio(db_path=Path(config.storage.paper_db_path)).pnl_summary()
-    pnl_val = paper_summary["total_pnl_usd"]
-    pnl_pct = paper_summary["total_pnl_pct"]
-    pnl_style = "bold green" if pnl_val >= 0 else "bold red"
-
-    mode_badge = (
-        "[bold black on yellow] DRY-RUN [/]"
-        if config.dry_run
-        else "[bold white on red] LIVE [/]"
-    )
-    profile_colors = {
-        "conservative": "bold cyan",
-        "balanced": "bold blue",
-        "aggressive": "bold red",
-    }
-    p_style = profile_colors.get(config.risk.profile, "bold magenta")
-    engine_colors = {
-        "rule_only": "bold green",
-        "single_veto": "bold yellow",
-        "multi_agent": "bold magenta",
-    }
-    e_style = engine_colors.get(config.decision_mode, "bold cyan")
-
-    header_grid = Table.grid(expand=True)
-    header_grid.add_column(justify="left")
-    header_grid.add_column(justify="right")
-    header_grid.add_row(
-        f"{mode_badge}  [{e_style}]{config.decision_mode.upper()}[/]  [dim]•[/]  "
-        f"[{p_style}]{config.risk.profile.upper()}[/]  [dim]•[/]  [bold]{config.schedule_interval_minutes}m[/]",
-        f"[dim]Paper Equity:[/] [bold white]${paper_summary['equity_usd']:.2f}[/] "
-        f"[{pnl_style}]({pnl_val:+.2f} / {pnl_pct:+.1f}%)[/]  "
-        f"[dim]W/L:[/] [green]{paper_summary['wins']}[/]/[red]{paper_summary['losses']}[/]",
-    )
-    title = Text.assemble(
-        ("⚡ NENOQUANT", "bold cyan"),
-        ("  •  ", "dim"),
-        ("Hyperliquid + Privyn MCP", "white"),
-    )
-    console.print(
-        Panel(
-            header_grid,
-            title=title,
-            border_style="cyan",
-            box=box.ROUNDED,
-            padding=(0, 2),
-        )
-    )
-
-    # Left Card: Strategy, Risk & Coin Scope
-    left_tbl = Table.grid(padding=(0, 2), expand=True)
-    left_tbl.add_column(style="dim", ratio=1)
-    left_tbl.add_column(style="bold", justify="right", ratio=1)
-    scope_str = (
-        f"Whitelist ({len(config.screener.whitelist_coins)})"
-        if config.screener.whitelist_coins
-        else f"All (>=$ {config.screener.min_volume_24h_usdm:.0f}M)"
-    )
-    left_tbl.add_row("Coin Scope", scope_str)
-    left_tbl.add_row("Lev / Margin", f"{config.risk.max_leverage_cap}x / {config.risk.margin_allocation_pct * 100:.0f}%")
-    left_tbl.add_row("Max Pos / R:R", f"{config.risk.max_open_positions} / 1:{config.risk.min_rr_ratio:.1f}")
-    left_tbl.add_row("Score / Rule", f"{config.screener.min_screener_score:.0f} / {config.rule_min_score:.0f}")
-    left_tbl.add_row("BE Lock / CD", f"+{config.risk.breakeven_trigger_roe_pct:.0f}% / {config.risk.per_coin_cooldown_minutes}m")
-    p2_badge = "Plan2+OBI" if (config.enable_plan2_signals and config.enable_obi_gate) else ("Plan2" if config.enable_plan2_signals else "Legacy")
-    left_tbl.add_row("Signals", p2_badge)
-
-    # Right Card: Connections, LLM & Stats
-    env_status = get_env_status(env_path)
-    stats = store.summary_stats()
-    expected_llm_key = LLM_PRESETS.get(config.llm.provider, ("", "", "OPENAI_API_KEY"))[2]
-    if config.llm.provider == "codex_cli":
-        llm_key_ok = bool(shutil.which("codex"))
-    elif not expected_llm_key:
-        llm_key_ok = True
-    else:
-        llm_key_ok = env_status.get(expected_llm_key, False)
-
-    right_tbl = Table.grid(padding=(0, 2), expand=True)
-    right_tbl.add_column(style="dim", ratio=1)
-    right_tbl.add_column(justify="right", ratio=1)
-    right_tbl.add_row("Privyn MCP", _badge(env_status["PRIVYN_MCP_URL"], "OK", "MISS"))
-    right_tbl.add_row("Telegram Bot", _badge(env_status["TELEGRAM_BOT_TOKEN"], "OK", "MISS"))
-    right_tbl.add_row(f"LLM ({config.llm.provider})", _badge(llm_key_ok, "READY", "MISS"))
-    right_tbl.add_row("Open Paper Pos", f"[bold cyan]{paper_summary['open_positions']}[/]")
-    right_tbl.add_row(
-        "Win Rate / PF",
-        f"[bold]{paper_summary['win_rate_pct']:.0f}%[/]  /  [bold]{paper_summary['profit_factor']:.2f}[/]",
-    )
-    right_tbl.add_row(
-        "Logs (Exec/Rej)",
-        f"{stats.get('total', 0)} ([green]{stats.get('executed', 0)}[/]/[red]{stats.get('rejected', 0)}[/])",
-    )
-
-    body = Table.grid(expand=True, padding=(0, 1))
-    body.add_column(ratio=1)
-    body.add_column(ratio=1)
-    body.add_row(
-        Panel(left_tbl, title=f"[{p_style}]{_tr(config, 'panel_risk')}[/]", border_style="blue", box=box.ROUNDED),
-        Panel(right_tbl, title=f"[bold green]{_tr(config, 'panel_status')}[/]", border_style="green", box=box.ROUNDED),
-    )
-    console.print(body)
-
-
-def _format_action_badge(action: str, side: str | None = None) -> str:
-    act = action.lower()
-    s = (side or "").lower()
-    if act in ("buy", "long") or (act == "open" and s == "long"):
-        return "[bold green]BUY / LONG[/]"
-    if act in ("sell", "short") or (act == "open" and s == "short"):
-        return "[bold red]SELL / SHORT[/]"
-    if act == "open":
-        return "[bold green]OPEN[/]"
-    if act == "close":
-        return "[bold magenta]CLOSE[/]"
-    if act == "set_protection":
-        return "[bold cyan]PROTECT[/]"
-    if act == "hold":
-        return "[bold yellow]HOLD[/]"
-    return f"[white]{action.upper()}[/]"
-
-
-def render_privyn_pnl(console: Console) -> None:
-    """Fetch and render live/paper Privyn account Equity, Open Positions & Recent Trades."""
-    from autotrader.mcp_client import PrivynHttpMcpClient
-
-    try:
-        acc = PrivynHttpMcpClient(dry_run=True).get_account()
-    except Exception as exc:
-        console.print(Panel(f"[dim]Privyn account unavailable: {exc}[/]", title="Privyn Account P/L", border_style="yellow"))
-        return
-
-    pnl24 = acc.agent.pnl24hUsd
-    pnl_style = "bold green" if pnl24 >= 0 else "bold red"
-    tbl = Table(
-        title=(
-            f"Privyn Account [{acc.mode.upper()}] — {acc.agent.name} | "
-            f"Equity: ${acc.equityUsd:.2f} | Free: ${acc.freeMarginUsd:.2f} | "
-            f"24h P/L: [{pnl_style}]${pnl24:+.2f}[/]"
-        ),
-        box=box.ROUNDED,
+    return Panel(
+        tbl,
+        title="[bold cyan]Live Action Feed (Scans + Trades)[/bold cyan]",
         border_style="cyan",
-        expand=True,
-    )
-    tbl.add_column("Coin", style="bold")
-    tbl.add_column("Side")
-    tbl.add_column("Lev", justify="right")
-    tbl.add_column("Size", justify="right")
-    tbl.add_column("Entry", justify="right")
-    tbl.add_column("Unrealized P/L", justify="right")
-
-    if not acc.positions:
-        tbl.add_row("-", "-", "-", "-", "-", "No open positions on Privyn")
-    else:
-        for pos in acc.positions:
-            p_color = "bold green" if pos.unrealizedPnlUsd >= 0 else "bold red"
-            tbl.add_row(
-                pos.coin,
-                _format_action_badge("open", pos.side),
-                f"{pos.leverage}x",
-                f"${pos.sizeUsd:.2f}",
-                f"${pos.entryPx:.4f}",
-                f"[{p_color}]${pos.unrealizedPnlUsd:+.2f} ({pos.returnOnMarginPct:+.1f}%)[/]",
-            )
-    console.print(tbl)
-
-    if acc.recentTrades:
-        rec_tbl = Table(title="Privyn Recent Closed Trades", box=box.ROUNDED, border_style="green", expand=True)
-        rec_tbl.add_column("Closed At", style="dim")
-        rec_tbl.add_column("Coin", style="bold")
-        rec_tbl.add_column("Side")
-        rec_tbl.add_column("Held (m)", justify="right")
-        rec_tbl.add_column("P/L ($)", justify="right")
-        rec_tbl.add_column("By")
-        for t in acc.recentTrades[:10]:
-            c = "bold green" if t.pnlUsd >= 0 else "bold red"
-            rec_tbl.add_row(
-                t.closedAt[:19],
-                t.coin,
-                _format_action_badge("open", t.side),
-                f"{t.heldMinutes:.0f}",
-                f"[{c}]${t.pnlUsd:+.2f}[/]",
-                t.closedBy,
-            )
-        console.print(rec_tbl)
-
-
-def render_paper_pnl(console: Console, paper: PaperPortfolio | None = None) -> None:
-    """Render Paper Portfolio Open Positions and Closed Per-Trade P/L tables."""
-    p = paper or PaperPortfolio()
-    acc = p.to_account_state()
-    summary = p.pnl_summary()
-    closed = p.get_closed_trades(limit=15)
-
-    # Open Positions Table
-    open_tbl = Table(
-        title=(
-            f"Paper Open Positions ({len(acc.positions)}) | "
-            f"Equity: ${summary['equity_usd']:.2f} | "
-            f"Total P/L: ${summary['total_pnl_usd']:+.2f} ({summary['total_pnl_pct']:+.2f}%)"
-        ),
         box=box.ROUNDED,
+    )
+
+
+def build_arena_panel(arena: dict[str, Any]) -> Panel:
+    tbl = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
+    tbl.add_column("SID", width=6)
+    tbl.add_column("Strategy", overflow="ellipsis")
+    tbl.add_column("Balance", justify="right", width=10)
+    tbl.add_column("Net PnL", justify="right", width=10)
+    tbl.add_column("Trades", justify="right", width=7)
+    tbl.add_column("Win%", justify="right", width=7)
+    tbl.add_column("Open", justify="right", width=5)
+
+    for r in arena.get("rows", []):
+        sid_style = "bold cyan" if r["is_live"] else "white"
+        pnl = r["net_pnl"]
+        pnl_style = "green" if pnl > 0 else ("red" if pnl < 0 else "dim")
+        tbl.add_row(
+            Text(r["sid"], style=sid_style),
+            r["name"],
+            f"${r['balance']:,.2f}",
+            Text(f"{pnl:+,.2f}", style=pnl_style),
+            str(r["trades"]),
+            f"{r['win_pct']:.0f}%" if r["trades"] > 0 else "-",
+            str(r["open"]) if r["open"] > 0 else "-",
+        )
+
+    subtitle = (
+        f"Total closed: {arena.get('total_trades', 0)} | "
+        f"Open positions: {arena.get('open_count', 0)}"
+    )
+    if arena.get("error"):
+        subtitle = f"DB read error: {arena['error']}"
+
+    return Panel(
+        tbl,
+        title="[bold magenta]Local Arena (Live Trio + SL Clones + Top 5)[/bold magenta]",
+        subtitle=f"[dim]{subtitle}[/dim]",
         border_style="magenta",
-        expand=True,
-    )
-    open_tbl.add_column("Coin", style="bold")
-    open_tbl.add_column("Side")
-    open_tbl.add_column("Lev", justify="right")
-    open_tbl.add_column("Size", justify="right")
-    open_tbl.add_column("Entry", justify="right")
-    open_tbl.add_column("Mark", justify="right")
-    open_tbl.add_column("SL / TP", justify="right")
-    open_tbl.add_column("Unrealized P/L", justify="right")
-
-    if not acc.positions:
-        open_tbl.add_row("-", "-", "-", "-", "-", "-", "-", "No open paper positions")
-    else:
-        for pos in acc.positions:
-            side_badge = _format_action_badge("open", pos.side)
-            pnl_color = "bold green" if pos.unrealizedPnlUsd >= 0 else "bold red"
-            tp_str = f"{pos.takeProfitPx:.4f}" if pos.takeProfitPx else "-"
-            sl_str = f"{pos.stopLossPx:.4f}" if pos.stopLossPx else "-"
-            open_tbl.add_row(
-                pos.coin,
-                side_badge,
-                f"{pos.leverage}x",
-                f"${pos.sizeUsd:.2f}",
-                f"${pos.entryPx:.4f}",
-                f"${(pos.markPx or pos.entryPx):.4f}",
-                f"{sl_str} / {tp_str}",
-                f"[{pnl_color}]${pos.unrealizedPnlUsd:+.2f} ({pos.returnOnMarginPct:+.1f}%)[/]",
-            )
-    console.print(open_tbl)
-
-    # Closed Trades Per-Trade P/L Table
-    closed_tbl = Table(
-        title=(
-            f"Paper Closed Trades P/L ({summary['closed_trades']} trades | "
-            f"Win Rate {summary['win_rate_pct']:.1f}% | PF {summary['profit_factor']:.2f})"
-        ),
         box=box.ROUNDED,
-        border_style="green",
-        expand=True,
     )
-    closed_tbl.add_column("Time (UTC)", style="dim", no_wrap=True)
-    closed_tbl.add_column("Coin", style="bold")
-    closed_tbl.add_column("Side")
-    closed_tbl.add_column("Entry -> Exit", justify="right")
-    closed_tbl.add_column("Size", justify="right")
-    closed_tbl.add_column("Fee", justify="right")
-    closed_tbl.add_column("Net P/L", justify="right")
-    closed_tbl.add_column("By")
-
-    if not closed:
-        closed_tbl.add_row("-", "-", "-", "-", "-", "-", "-", "No closed paper trades yet")
-    else:
-        for t in closed:
-            ts = str(t["closed_at"])[11:19]
-            pnl = float(t["pnl_usd"])
-            roe = float(t["roe_pct"])
-            pnl_color = "bold green" if pnl >= 0 else "bold red"
-            closed_tbl.add_row(
-                ts,
-                str(t["coin"]),
-                _format_action_badge("open", str(t["side"])),
-                f"${float(t['entry_px']):.4f} -> ${float(t['exit_px']):.4f}",
-                f"${float(t['size_usd']):.2f}",
-                f"${float(t['fee_usd']):.3f}",
-                f"[{pnl_color}]${pnl:+.2f} ({roe:+.1f}%)[/]",
-                str(t["closed_by"]),
-            )
-    console.print(closed_tbl)
 
 
-def render_recent_decisions(
-    console: Console,
-    store: DecisionStore,
-    limit: int = 12,
-    *,
-    config: AutotraderConfig | None = None,
-) -> None:
-    cfg = config or AutotraderConfig()
-    records = store.get_recent_records(limit=limit)
-    tbl = Table(
-        title=_tr(cfg, "recent_title", limit=limit),
-        box=box.ROUNDED,
-        border_style="cyan",
-        expand=True,
+def _preset_menu_items() -> list[tuple[str, str]]:
+    """Return ordered selectable rows for Tab 2: presets + editable params of active preset."""
+    data = load_settings()
+    items: list[tuple[str, str]] = []
+    for pid in (data.get("presets") or {}).keys():
+        items.append(("preset", pid))
+    items.extend(
+        [
+            ("param", "margin_fraction"),
+            ("param", "cooldown_seconds"),
+            ("param", "cooldown_loss_only"),
+            ("param", "poll_seconds"),
+            ("strat", "I05"),
+            ("strat", "J01"),
+            ("strat", "F01"),
+            ("strat", "B05"),
+        ]
     )
-    tbl.add_column(_tr(cfg, "col_time"), style="dim", no_wrap=True)
-    tbl.add_column(_tr(cfg, "col_mode"), no_wrap=True)
-    tbl.add_column(_tr(cfg, "col_coin"), style="bold")
-    tbl.add_column(_tr(cfg, "col_action"), no_wrap=True)
-    tbl.add_column(_tr(cfg, "col_conf"), justify="right")
-    tbl.add_column(_tr(cfg, "col_status"))
-    tbl.add_column(_tr(cfg, "col_reason"), overflow="fold")
+    return items
 
-    if not records:
-        tbl.add_row("-", "-", "-", "-", "-", "-", _tr(cfg, "no_records"))
-    else:
-        for r in records:
-            ts = r.timestamp[11:19] if len(r.timestamp) >= 19 else r.timestamp
-            mode = "[yellow]DRY[/]" if r.dry_run else "[red]LIVE[/]"
-            status = (
-                "[bold green]EXEC[/]"
-                if r.executed
-                else ("[green]OK[/]" if r.approved else "[bold red]REJECT[/]")
-            )
+
+def build_presets_and_params_panel(cursor: int) -> Panel:
+    data = load_settings()
+    active_id = data.get("active_preset", "live_combo_v1")
+    presets = data.get("presets", {})
+    active_cfg = presets.get(active_id, {})
+    items = _preset_menu_items()
+    cursor = max(0, min(cursor, len(items) - 1))
+
+    tbl = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
+    tbl.add_column("", width=2)
+    tbl.add_column("Section / Item", width=24)
+    tbl.add_column("Value", width=22)
+    tbl.add_column("Hint / Description", overflow="fold")
+
+    for idx, (kind, key) in enumerate(items):
+        sel = idx == cursor
+        ptr = "▶" if sel else " "
+        row_style = "bold black on yellow" if sel else ""
+
+        if kind == "preset":
+            cfg = presets[key]
+            is_active = key == active_id
+            star = "★ " if is_active else "  "
+            strats = "+".join(cfg.get("strategies") or [])
+            margin = f"{int(round(float(cfg.get('margin_fraction', 0.8)) * 100))}%"
+            cd = f"{int(round(float(cfg.get('cooldown_seconds', 900)) / 60))}m"
             tbl.add_row(
-                ts,
-                mode,
-                r.coin,
-                _format_action_badge(r.action, r.decision.side),
-                f"{r.decision.confidence:.2f}",
-                status,
-                r.decision.reason[:70],
+                ptr,
+                f"{star}{key}",
+                f"{strats} | {margin} | {cd}",
+                str(cfg.get("name") or ""),
+                style=row_style or ("bold green" if is_active else ""),
             )
-    console.print(tbl)
+        elif kind == "param":
+            if key == "margin_fraction":
+                val = f"{int(round(float(active_cfg.get(key, 0.8)) * 100))}%"
+                hint = "← / → adjust ±5% (10%–90%)"
+            elif key == "cooldown_seconds":
+                val = f"{int(round(float(active_cfg.get(key, 900)) / 60))} min"
+                hint = "← / → adjust ±5 min (0–120m)"
+            elif key == "cooldown_loss_only":
+                val = "ON (loss only)" if active_cfg.get(key, True) else "OFF (every trade)"
+                hint = "← / → / Enter toggle"
+            else:
+                val = f"{int(active_cfg.get(key, 30))} sec"
+                hint = "← / → adjust ±5s (10–120s)"
+            tbl.add_row(ptr, f"  Param: {key}", val, hint, style=row_style or "cyan")
+        else:
+            enabled = key in (active_cfg.get("strategies") or [])
+            val = "ENABLED" if enabled else "DISABLED"
+            tbl.add_row(
+                ptr,
+                f"  Strategy: {key}",
+                val,
+                "← / → / Enter toggle ON/OFF in active preset",
+                style=row_style or ("green" if enabled else "dim"),
+            )
+
+    return Panel(
+        tbl,
+        title=f"[bold yellow]Presets & Parameters (Active: {active_id})[/bold yellow]",
+        subtitle="[dim]↑/↓ select | Enter activate preset | ←/→ adjust value | saved to config/live_settings.json[/dim]",
+        border_style="yellow",
+        box=box.ROUNDED,
+    )
 
 
-# ---------------------------------------------------------------------------
-# Interactive Setup Wizards
-# ---------------------------------------------------------------------------
+def build_mcp_panel(cursor: int, editing: bool, edit_buf: str) -> Panel:
+    mcp = get_mcp_config()
+    cursor = max(0, min(cursor, len(MCP_FIELDS) - 1))
 
-def edit_settings_menu(
-    console: Console,
-    config: AutotraderConfig,
-    config_path: Path,
-) -> AutotraderConfig:
-    """Interactive arrow-key settings editor that validates and saves to `config.yaml`."""
-    while True:
-        console.print()
-        hint = "↑/↓ เลื่อน   Enter เลือก   Esc กลับ" if config.language == "th" else "↑/↓ Move   Enter Select   Esc Back"
-        choice = arrow_select(
-            console,
-            f"[bold yellow]{_tr(config, 'settings_title')}[/]",
+    tbl = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
+    tbl.add_column("", width=2)
+    tbl.add_column("MCP Setting", width=26)
+    tbl.add_column("Current Value", overflow="fold")
+
+    for idx, (field, label) in enumerate(MCP_FIELDS):
+        sel = idx == cursor
+        ptr = "▶" if sel else " "
+        val = str(mcp.get(field, ""))
+        if sel and editing:
+            val_display = Text(f"{edit_buf}▌", style="bold black on cyan")
+            row_style = "bold white"
+        else:
+            val_display = Text(val, style="bold black on yellow" if sel else "white")
+            row_style = "bold black on yellow" if sel else ""
+        tbl.add_row(ptr, label, val_display, style=row_style)
+
+    subtitle = (
+        "Typing... Press Enter to SAVE, Esc to CANCEL"
+        if editing
+        else "↑/↓ select field | Enter to edit value | saved to config/live_settings.json"
+    )
+    return Panel(
+        tbl,
+        title="[bold cyan]MCP Configuration (config/live_settings.json)[/bold cyan]",
+        subtitle=f"[bold cyan]{subtitle}[/bold cyan]",
+        border_style="cyan",
+        box=box.ROUNDED,
+    )
+
+
+def build_footer(active_tab: int, editing: bool, status_msg: str = "") -> Panel:
+    txt = Text()
+    if editing:
+        txt.append(" [Enter] ", style="bold black on green")
+        txt.append(" Save   ", style="white")
+        txt.append(" [Esc] ", style="bold white on red")
+        txt.append(" Cancel", style="white")
+    else:
+        txt.append(" [Tab / 1-4] ", style="bold black on cyan")
+        txt.append(" Switch Tab   ", style="white")
+        txt.append(" [↑/↓] ", style="bold black on yellow")
+        txt.append(" Move   ", style="white")
+        if active_tab == 2:
+            txt.append(" [←/→/Enter] ", style="bold black on green")
+            txt.append(" Edit/Select   ", style="white")
+        elif active_tab == 3:
+            txt.append(" [Enter] ", style="bold black on green")
+            txt.append(" Edit Field   ", style="white")
+        txt.append(" [q] ", style="bold white on red")
+        txt.append(" Quit", style="white")
+    if status_msg:
+        txt.append(f"   |   {status_msg}", style="bold green")
+    return Panel(txt, box=box.ROUNDED, border_style="dim", padding=(0, 1))
+
+
+def _pixel_bot_card(
+    name: str,
+    role: str,
+    color: str,
+    status_text: str,
+    status_style: str,
+    frame: int,
+    active_trade: bool = False,
+) -> Panel:
+    """Render a 2-frame animated 8-bit Unicode pixel-art bot sprite."""
+    if active_trade:
+        # Battle / Holding position pose (arms up!)
+        art_frames = [
             [
-                ("1", _tr(config, "s1")),
-                ("2", _tr(config, "s2")),
-                ("3", _tr(config, "s3")),
-                ("4", _tr(config, "s4")),
-                ("0", _tr(config, "s0")),
+                "  ▄▄▄▄▄  ",
+                "▀█■███■█▀",
+                " ███████ ",
+                "  █▀ ▀█  ",
             ],
-            border_style="yellow",
-            hint=hint,
-        )
-        if choice == "0":
-            return config
-
-        if choice == "1":
-            dry_run = Confirm.ask("Keep DRY_RUN enabled (safe simulation)?", default=config.dry_run)
-            if not dry_run:
-                confirm_live = Confirm.ask(
-                    "[bold red]WARNING:[/] Enable LIVE trading with real orders?",
-                    default=False,
-                )
-                dry_run = not confirm_live
-            decision_mode = arrow_select(
-                console,
-                "[bold cyan]Decision Mode[/]",
-                [
-                    ("rule_only", "rule_only   — โค้ดล้วน 0 LLM (เร็วสุด 2 วิ, Backtest ได้)"),
-                    ("single_veto", "single_veto — โค้ด + LLM เช็คกับดัก 1 รอบ"),
-                    ("multi_agent", "multi_agent — TradingAgents เต็มรูปแบบ (Bull vs Bear)"),
-                ],
-                default_value=config.decision_mode,
-                hint=hint,
-            )
-            interval = IntPrompt.ask(
-                "Schedule interval (minutes)",
-                default=config.schedule_interval_minutes,
-            )
-            notify_hold = Confirm.ask("Send Telegram alert on HOLD?", default=config.notify_on_hold)
-            config.dry_run = dry_run
-            config.decision_mode = decision_mode  # type: ignore[assignment]
-            config.schedule_interval_minutes = max(1, interval)
-            config.notify_on_hold = notify_hold
-
-        elif choice == "2":
-            preset = arrow_select(
-                console,
-                "[bold magenta]Trading Mode Preset[/]",
-                [
-                    ("conservative", "Conservative (เสี่ยงต่ำ) — 5 เหรียญหลัก | Max 5x | 20% margin"),
-                    ("balanced", "Balanced     (สมดุล)   — 10 เหรียญใหญ่ | Max 10x | 25% margin"),
-                    ("aggressive", "Aggressive   (เสี่ยงสูง) — ทั้งตลาด >=$5M | Max 40x | 88% margin"),
-                    ("custom", "Custom       (ปรับเองทีละค่า)"),
-                ],
-                default_value=config.risk.profile,
-                border_style="magenta",
-                hint=hint,
-            )
-            if preset in RISK_PRESETS:
-                config = apply_risk_preset(config, preset)
-                console.print(f"[green]Applied '{preset}' preset.[/]")
-            if preset == "custom" or Confirm.ask("Fine-tune individual risk numbers?", default=False):
-                config.risk.max_leverage_cap = max(
-                    1, min(50, IntPrompt.ask("Max leverage cap (1-50)", default=config.risk.max_leverage_cap))
-                )
-                alloc_pct = FloatPrompt.ask(
-                    "Margin allocation per trade (% of free margin, e.g. 30)",
-                    default=round(config.risk.margin_allocation_pct * 100, 1),
-                )
-                config.risk.margin_allocation_pct = max(0.05, min(0.95, alloc_pct / 100.0))
-                config.risk.max_open_positions = max(
-                    1, min(5, IntPrompt.ask("Max open positions (1-5)", default=config.risk.max_open_positions))
-                )
-                config.risk.min_confidence = max(
-                    0.1, min(0.99, FloatPrompt.ask("Min LLM confidence (0.1-0.99)", default=config.risk.min_confidence))
-                )
-                config.risk.min_rr_ratio = max(
-                    1.0, FloatPrompt.ask("Min Risk:Reward ratio", default=config.risk.min_rr_ratio)
-                )
-                config.risk.breakeven_trigger_roe_pct = max(
-                    5.0,
-                    FloatPrompt.ask(
-                        "Breakeven lock trigger ROE (%)",
-                        default=config.risk.breakeven_trigger_roe_pct,
-                    ),
-                )
-                target_raw = Prompt.ask(
-                    "Equity target USD to close all & pause (blank or 'none' to disable)",
-                    default="" if config.risk.equity_target_usd is None else str(config.risk.equity_target_usd),
-                ).strip()
-                if not target_raw or target_raw.lower() in ("none", "null", "off"):
-                    config.risk.equity_target_usd = None
-                else:
-                    config.risk.equity_target_usd = max(1.0, float(target_raw))
-
-        elif choice == "3":
-            provider = Prompt.ask(
-                "LLM provider",
-                choices=list(LLM_PRESETS.keys()),
-                default=config.llm.provider if config.llm.provider in LLM_PRESETS else "openai",
-            )
-            default_quick, default_deep, _ = LLM_PRESETS[provider]
-            config.llm.provider = provider
-            config.llm.quick_model = Prompt.ask("Quick-thinking model", default=default_quick)
-            config.llm.deep_model = Prompt.ask("Deep-thinking model", default=default_deep)
-            config.llm.max_debate_rounds = max(
-                0, min(3, IntPrompt.ask("Bull/Bear debate rounds (0-3)", default=config.llm.max_debate_rounds))
-            )
-
-        elif choice == "4":
-            wl_default = ",".join(config.screener.whitelist_coins)
-            wl_raw = Prompt.ask(
-                "Whitelist coins comma-separated (e.g. BTC,ETH,SOL or 'all' for whole market)",
-                default=wl_default if wl_default else "all",
-            ).strip()
-            if not wl_raw or wl_raw.lower() in ("all", "none", "*"):
-                config.screener.whitelist_coins = []
-            else:
-                config.screener.whitelist_coins = [
-                    c.strip().upper() for c in wl_raw.split(",") if c.strip()
-                ]
-            config.screener.min_volume_24h_usdm = max(
-                0.5, FloatPrompt.ask("Min 24h Volume ($M)", default=config.screener.min_volume_24h_usdm)
-            )
-            config.screener.min_screener_score = max(
-                10.0, min(95.0, FloatPrompt.ask("Min Screener Score (0-100)", default=config.screener.min_screener_score))
-            )
-            config.rule_min_score = max(
-                10.0, min(95.0, FloatPrompt.ask("Rule-Only Min Score (0-100)", default=config.rule_min_score))
-            )
-            config.enable_plan2_signals = Confirm.ask(
-                "Enable Plan 2 Signals (RS Leader/Laggard, Ensemble HMA, Hull-Keltner, CHOP)?",
-                default=config.enable_plan2_signals,
-            )
-            config.enable_obi_gate = Confirm.ask(
-                "Enable Hyperliquid L2 Orderbook Imbalance (OBI) Gate?",
-                default=config.enable_obi_gate,
-            )
-            config.screener.top_candidates_for_llm = max(
-                1, min(5, IntPrompt.ask("Max candidates evaluated per cycle", default=config.screener.top_candidates_for_llm))
-            )
-
-        save_config(config, config_path)
-        console.print(f"[bold green]Saved settings to {config_path}[/]")
-
-
-def edit_env_menu(console: Console, env_path: Path = DEFAULT_ENV_PATH) -> None:
-    """Interactive `.env` credentials setup using arrow keys."""
-    status = get_env_status(env_path)
-    key_options = [
-        ("PRIVYN_MCP_URL", f"PRIVYN_MCP_URL      ({'SET' if status['PRIVYN_MCP_URL'] else 'MISSING'})"),
-        ("PRIVYN_MCP_TOKEN", f"PRIVYN_MCP_TOKEN    ({'SET' if status['PRIVYN_MCP_TOKEN'] else 'MISSING'})"),
-        ("OPENAI_API_KEY", f"OPENAI_API_KEY      ({'SET' if status['OPENAI_API_KEY'] else 'MISSING'})"),
-        ("GEMINI_API_KEY", f"GEMINI_API_KEY      ({'SET' if status['GEMINI_API_KEY'] else 'MISSING'})"),
-        ("ANTHROPIC_API_KEY", f"ANTHROPIC_API_KEY   ({'SET' if status['ANTHROPIC_API_KEY'] else 'MISSING'})"),
-        ("DEEPSEEK_API_KEY", f"DEEPSEEK_API_KEY    ({'SET' if status['DEEPSEEK_API_KEY'] else 'MISSING'})"),
-        ("TELEGRAM_BOT_TOKEN", f"TELEGRAM_BOT_TOKEN  ({'SET' if status['TELEGRAM_BOT_TOKEN'] else 'MISSING'})"),
-        ("BACK", "← Back / ย้อนกลับ"),
-    ]
-    key_name = arrow_select(
-        console,
-        "[bold green]API Keys & Connections (.env)[/]",
-        key_options,
-        border_style="green",
-    )
-    if key_name == "BACK":
-        return
-    val = Prompt.ask(f"Paste/enter value for {key_name} (leave empty to cancel)", default="")
-    if val.strip():
-        upsert_env_key(key_name, val.strip(), env_path)
-        console.print(f"[bold green]Updated {key_name} in {env_path}[/]")
-    else:
-        console.print("[dim]Cancelled (no changes written).[/]")
-
-
-def close_position_menu(console: Console, *, is_th: bool = True) -> None:
-    """Interactive emergency position closer for open Privyn positions."""
-    from autotrader.mcp_client import PrivynHttpMcpClient
-
-    client = PrivynHttpMcpClient(dry_run=False)
-    try:
-        acc = client.get_account()
-    except Exception as exc:
-        console.print(Panel(str(exc), title="[red]Privyn Error[/]", border_style="red"))
-        return
-
-    if not acc.positions:
-        msg = "ไม่มีไม้ที่เปิดอยู่บน Privyn ตอนนี้ครับ" if is_th else "No open positions on Privyn."
-        console.print(Panel(f"[dim]{msg}[/]", title="[yellow]Close Position[/]", border_style="yellow"))
-        return
-
-    opts: list[tuple[str, str]] = []
-    for p in acc.positions:
-        opts.append(
-            (
-                p.coin,
-                f"{p.coin} {p.side.upper()} {p.leverage}x | Size ${p.sizeUsd:.2f} | "
-                f"uPnL ${p.unrealizedPnlUsd:+.2f} ({p.returnOnMarginPct:+.1f}%)",
-            )
-        )
-    if len(acc.positions) > 1:
-        opts.append(("__ALL__", "🛑 ปิดทั้งหมด (CLOSE ALL POSITIONS)" if is_th else "🛑 CLOSE ALL POSITIONS"))
-    opts.append(("__BACK__", "← ยกเลิก / Back"))
-
-    selected = arrow_select(
-        console,
-        "[bold red]🛑 เลือกไม้ที่ต้องการปิดบน Privyn[/]" if is_th else "[bold red]🛑 Close Position on Privyn[/]",
-        opts,
-        border_style="red",
-    )
-    if selected == "__BACK__":
-        return
-
-    targets = [p.coin for p in acc.positions] if selected == "__ALL__" else [selected]
-    if not Confirm.ask(f"[bold red]ยืนยันปิดไม้ {', '.join(targets)} (100%)?[/]", default=False):
-        console.print("[dim]Cancelled.[/]")
-        return
-
-    for coin in targets:
-        try:
-            res = client.close_position(coin=coin, fraction=1.0, reason="Manual close via NenoQuant TUI")
-            console.print(f"[bold green]Closed {coin}:[/] {res}")
-        except Exception as exc:
-            console.print(f"[bold red]Failed to close {coin}:[/] {exc}")
-
-
-# ---------------------------------------------------------------------------
-# Main Interactive Loop
-# ---------------------------------------------------------------------------
-
-def market_maker_menu(console: Console, *, is_th: bool) -> None:
-    title = "ทำตลาดจำลอง (Paper Trade)" if is_th else "Market Maker (Paper Trade)"
-    choice = arrow_select(console, title, [
-        ("run", "เริ่มทำตลาดจำลอง" if is_th else "Start paper session"),
-        ("stats", "ดูสถิติการจับคู่ล่าสุด" if is_th else "View recent fill stats"),
-        ("0", "← ย้อนกลับ" if is_th else "← Back"),
-    ])
-    defaults = MarketMakerConfig()
-    if choice == "run":
-        try:
-            config = MarketMakerConfig(
-                coin=Prompt.ask("เหรียญ (เช่น BTC, ETH, SOL)" if is_th else "Coin (e.g. BTC, ETH, SOL)",
-                                default=defaults.coin, console=console),
-                order_usd=FloatPrompt.ask("ขนาดคำสั่ง (USD)" if is_th else "Order size (USD)",
-                                          default=defaults.order_usd, console=console),
-                base_spread_bps=FloatPrompt.ask("ครึ่งสเปรดพื้นฐาน (bps)" if is_th else "Base half-spread (bps)",
-                                                default=defaults.base_spread_bps, console=console),
-                max_inventory_usd=FloatPrompt.ask("เพดานสถานะสุทธิ (USD)" if is_th else "Max inventory (USD)",
-                                                  default=defaults.max_inventory_usd, console=console),
-                interval_sec=FloatPrompt.ask("ช่วงดึงข้อมูล (วินาที)" if is_th else "Poll interval (seconds)",
-                                             default=defaults.interval_sec, console=console),
-            )
-            run_market_maker(config, output=console.file)
-        except KeyboardInterrupt:
-            return
-        except (ValueError, OSError) as exc:
-            console.print(Text(str(exc), style="red"))
-    elif choice == "stats":
-        try:
-            rows = recent_fills(defaults.csv_path)
-            if rows:
-                table = Table(title="การจับคู่จำลองล่าสุด" if is_th else "Recent market maker fills")
-                labels = ("เวลา (UTC)", "เหรียญ", "ฝั่ง", "ราคา", "ค่าธรรมเนียม", "สถานะ (USD)", "P/L สุทธิ", "Max DD") if is_th else (
-                    "Time (UTC)", "Coin", "Side", "Price", "Fee (USD)", "Inv (USD)", "Net P/L", "Max DD",
-                )
-                for label in labels:
-                    table.add_column(label)
-                for row in rows:
-                    table.add_row(
-                        Text(row["timestamp"][:19].replace("T", " ")), Text(row["coin"]), Text(row["side"]),
-                        f'{float(row["price"]):.8g}', f'{float(row["fee_usd"]):.4f}',
-                        f'{float(row["inventory_usd_after"]):+.2f}', f'{float(row["total_pnl_usd"]):+.4f}',
-                        f'{float(row["max_drawdown_pct"]):.3f}%',
-                    )
-                console.print(table)
-            else:
-                console.print("ยังไม่มีประวัติการจับคู่จำลอง" if is_th else "No market maker fills logged yet.")
-        except (ValueError, OSError, TypeError) as exc:
-            console.print(Text(str(exc), style="red"))
-    else:
-        return
-    Prompt.ask("กด Enter เพื่อกลับ" if is_th else "Press Enter to return", default="", console=console)
-
-
-def run_tui(
-    config_path: Path = DEFAULT_CONFIG_PATH,
-    env_path: Path = DEFAULT_ENV_PATH,
-    *,
-    snapshot: bool = False,
-) -> int:
-    console = Console()
-    config = load_config(config_path)
-    store = DecisionStore(
-        sqlite_path=Path(config.storage.sqlite_path),
-        jsonl_path=Path(config.storage.jsonl_path),
-    )
-
-    if snapshot:
-        render_dashboard(console, config, store, env_path=env_path, clear=False)
-        render_recent_decisions(console, store, limit=5, config=config)
-        return 0
-
-    last_choice = "loop_paper"
-    while True:
-        config = load_config(config_path)
-        render_dashboard(console, config, store, env_path=env_path, clear=True)
-        is_th = config.language == "th"
-        hint = "↑/↓ เลื่อน   Enter เลือก   Esc/q ออก" if is_th else "↑/↓ Move   Enter Select   Esc/q Exit"
-        privyn_mode_tag = "DRY-RUN" if config.dry_run else "LIVE เงินจริง!"
-        menu_options = (
             [
-                ("__SEP__1", "── ▶ เทรดอัตโนมัติ (AUTO-TRADE) ──────────────────────"),
-                ("loop_privyn", f"🔁 Auto-Loop: Hyperliquid + Privyn [{privyn_mode_tag}] (ทุก {config.schedule_interval_minutes}m)"),
-                ("loop_paper", f"🔁 Auto-Loop: Local Paper $100 (ทุก {config.schedule_interval_minutes}m)"),
-                ("3", f"▶ สแกน 1 รอบ: Hyperliquid + Privyn [{privyn_mode_tag}]"),
-                ("2", "▶ สแกน 1 รอบ: Local Paper $100"),
-                ("mm_paper", "▶ ทำตลาดจำลอง (Market Maker — Paper Trade)"),
-                ("__SEP__2", "── 📊 พอร์ต & ควบคุมไม้ (PORTFOLIO) ───────────────────"),
-                ("4", "📊 ดูพอร์ต Privyn + Paper P/L & ประวัติไม้"),
-                ("close_pos", "🛑 ปิดไม้ฉุกเฉินบน Privyn (เลือกเหรียญ / ปิดทั้งหมด)"),
-                ("__SEP__3", "── ⚙ ตั้งค่า & เครื่องมือ (SETUP & TOOLS) ──────────────"),
-                ("s", f"⚡ สลับโหมดเร็ว (ตอนนี้: {config.risk.profile.upper()})"),
-                ("5", "⚙ ตั้งค่าระบบละเอียด (Risk / Whitelist / Plan 2 / OBI)"),
-                ("6", "🔑 ตั้งค่า API Keys & Token (.env)"),
-                ("8", "🧪 Backtest Arena (เทียบ 9 กลยุทธ์บน Hyperliquid)"),
-                ("7", "📨 ทดสอบส่ง Telegram"),
-                ("1", "🧩 ทดสอบ Mock จำลอง (Offline)"),
-                ("l", "🌐 เปลี่ยนภาษา / Switch Language (TH → EN)"),
-                ("0", "✖ ออกจากโปรแกรม"),
-            ]
-            if is_th
-            else [
-                ("__SEP__1", "── ▶ AUTO-TRADE & SCAN ──────────────────────────────"),
-                ("loop_privyn", f"🔁 Auto-Loop: Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}] ({config.schedule_interval_minutes}m)"),
-                ("loop_paper", f"🔁 Auto-Loop: Local Paper $100 ({config.schedule_interval_minutes}m)"),
-                ("3", f"▶ Scan 1 Cycle: Hyperliquid + Privyn [{'DRY-RUN' if config.dry_run else 'LIVE!'}]"),
-                ("2", "▶ Scan 1 Cycle: Local Paper $100"),
-                ("mm_paper", "▶ Market Maker (Paper Trade)"),
-                ("__SEP__2", "── 📊 PORTFOLIO & ORDERS ────────────────────────────"),
-                ("4", "📊 View Privyn + Paper P/L & Trade History"),
-                ("close_pos", "🛑 Emergency Close Position / Close All (Privyn)"),
-                ("__SEP__3", "── ⚙ SETUP & TOOLS ──────────────────────────────────"),
-                ("s", f"⚡ Quick Trading Mode (Current: {config.risk.profile.upper()})"),
-                ("5", "⚙ Full Settings (Risk / Whitelist / Plan 2 / OBI)"),
-                ("6", "🔑 API Keys & Tokens (.env)"),
-                ("8", "🧪 Backtest Arena (9 Strategies on Hyperliquid)"),
-                ("7", "📨 Test Telegram Alert"),
-                ("1", "🧩 Offline Mock Demo"),
-                ("l", "🌐 Switch Language / เปลี่ยนภาษา (EN → TH)"),
-                ("0", "✖ Exit"),
-            ]
-        )
-        choice = arrow_select(
-            console,
-            f"[bold white]{_tr(config, 'panel_control')}[/]",
-            menu_options,
-            default_value=last_choice,
-            border_style="cyan",
-            hint=hint,
-        )
-        last_choice = choice
+                "▀ ▄▄▄▄▄ ▀",
+                " █■███■█ ",
+                " ███████ ",
+                " ▄█   █▄ ",
+            ],
+        ]
+    else:
+        # Idle / Scanning bounce pose
+        art_frames = [
+            [
+                "  ▄▄▄▄▄  ",
+                " █■███■█ ",
+                " ███████ ",
+                "  █   █  ",
+            ],
+            [
+                "         ",
+                "  ▄▄▄▄▄  ",
+                " █■███■█ ",
+                " ▀█▀▀▀█▀ ",
+            ],
+        ]
 
-        if choice == "0":
-            console.print(f"[dim]{_tr(config, 'goodbye')}[/]")
-            return 0
+    lines = art_frames[frame % 2]
+    body = Text(justify="center")
+    for ln in lines:
+        body.append(ln + "\n", style=f"bold {color}")
+    body.append(f"{name}\n", style="bold white")
+    body.append(f"{role}\n", style="dim")
+    body.append(f"[ {status_text} ]", style=status_style)
+    border = "bold yellow" if active_trade else color
+    return Panel(body, box=box.SQUARE, border_style=border, padding=(0, 1))
 
-        if choice == "mm_paper":
-            market_maker_menu(console, is_th=is_th)
-            continue
 
-        if choice == "close_pos":
-            console.print()
-            close_position_menu(console, is_th=is_th)
-            Prompt.ask(_tr(config, "press_enter"), default="")
-            continue
+def build_8bit_squad_panel(state: dict[str, Any], frame: int) -> Panel:
+    preset_id, preset = get_active_preset()
+    enabled = set(preset.get("strategies") or list(ALL_LIVE_STRATS))
+    pos = state.get("open_position")
+    holding_sid = ""
+    holding_label = ""
+    if isinstance(pos, dict) and pos:
+        holding_sid = str(pos.get("strategy_id") or "")
+        coin = pos.get("coin", "?")
+        side = str(pos.get("side", "")).upper()
+        holding_label = f"IN {coin} {side}!"
 
-        if choice in ("loop_paper", "loop_privyn"):
-            if choice == "loop_privyn" and not config.dry_run:
-                ok_live = Confirm.ask(
-                    "[bold red]WARNING:[/] Start LIVE Auto-Loop (Hyperliquid Data + Privyn Execution)?",
-                    default=False,
-                )
-                if not ok_live:
+    now_bkk = datetime.now(BKK_TZ)
+    next_5m = ((now_bkk.minute // 5) + 1) * 5
+    next_5m_str = f"{(now_bkk.hour + next_5m // 60) % 24:02d}:{next_5m % 60:02d}"
+    next_15m = ((now_bkk.minute // 15) + 1) * 15
+    next_15m_str = f"{(now_bkk.hour + next_15m // 60) % 24:02d}:{next_15m % 60:02d}"
+
+    def _bot_status(sid: str, next_bar: str) -> tuple[str, str, bool]:
+        if sid not in enabled:
+            return ("OFF", "dim", False)
+        if holding_sid == sid:
+            return (holding_label, "bold black on yellow", True)
+        if holding_sid:
+            return ("WAIT 1-POS", "dim yellow", False)
+        return (f"SCAN {next_bar}", "bold green", False)
+
+    s_i05, st_i05, tr_i05 = _bot_status("I05", next_5m_str)
+    s_j01, st_j01, tr_j01 = _bot_status("J01", next_15m_str)
+    s_f01, st_f01, tr_f01 = _bot_status("F01", next_15m_str)
+    s_b05, st_b05, tr_b05 = _bot_status("B05", next_15m_str)
+
+    grid = Table.grid(expand=True, padding=(0, 1))
+    grid.add_column(ratio=1)
+    grid.add_column(ratio=1)
+    grid.add_column(ratio=1)
+    grid.add_column(ratio=1)
+    grid.add_row(
+        _pixel_bot_card("I05 SCOUT", "BTC 5m • 15x", "cyan", s_i05, st_i05, frame, tr_i05),
+        _pixel_bot_card("J01 KNIGHT", "10c 15m • 10x", "green", s_j01, st_j01, frame + 1, tr_j01),
+        _pixel_bot_card("F01 MAGE", "10c 15m • 10x", "magenta", s_f01, st_f01, frame, tr_f01),
+        _pixel_bot_card("B05 ROGUE", "Basis 15m • 10x", "yellow", s_b05, st_b05, frame + 1, tr_b05),
+    )
+
+    dots = "." * ((frame % 3) + 1)
+    title_status = f"HOLDING {holding_label}" if holding_sid else f"SCANNING{dots:<3}"
+    return Panel(
+        grid,
+        title=f"[bold green]👾 8-BIT REAL MONEY SQUAD — {title_status}[/bold green]",
+        subtitle=f"[dim]Preset: {preset_id} | 1 Position Max | Press [2] Arena [3] Presets [4] MCP[/dim]",
+        border_style="green",
+        box=box.DOUBLE,
+    )
+
+
+def build_layout(
+    active_tab: int = 0,
+    cursor: int = 0,
+    editing: bool = False,
+    edit_buf: str = "",
+    status_msg: str = "",
+    frame: int = 0,
+) -> Layout:
+    procs = check_processes()
+    layout = Layout()
+    layout.split_column(
+        Layout(name="header", size=3),
+        Layout(name="body", ratio=1),
+        Layout(name="footer", size=3),
+    )
+    layout["header"].update(build_header(procs, active_tab))
+
+    if active_tab == 0:
+        state = load_live_state()
+        body = Layout()
+        body.split_column(Layout(name="squad", size=11), Layout(name="bottom", ratio=1))
+        body["bottom"].split_row(Layout(name="live", ratio=4), Layout(name="events", ratio=6))
+        body["squad"].update(build_8bit_squad_panel(state, frame))
+        body["live"].update(build_live_panel(state))
+        body["events"].update(build_events_panel(load_live_events(limit=8), state))
+        layout["body"].update(body)
+    elif active_tab == 1:
+        layout["body"].update(build_arena_panel(load_arena_snapshot()))
+    elif active_tab == 2:
+        layout["body"].update(build_presets_and_params_panel(cursor))
+    else:
+        layout["body"].update(build_mcp_panel(cursor, editing, edit_buf))
+
+    layout["footer"].update(build_footer(active_tab, editing, status_msg))
+    return layout
+
+
+def _read_key(timeout: float) -> str | None:
+    """Read a single key or ANSI arrow escape sequence without blocking."""
+    if not sys.stdin.isatty():
+        time.sleep(timeout)
+        return None
+    fd = sys.stdin.fileno()
+    rlist, _, _ = select.select([fd], [], [], timeout)
+    if not rlist:
+        return None
+    ch = os.read(fd, 1).decode("utf-8", errors="ignore")
+    if ch == "\x1b":
+        # Check for escape sequence (arrow keys: \x1b[A, \x1b[B, \x1b[C, \x1b[D)
+        r2, _, _ = select.select([fd], [], [], 0.03)
+        if not r2:
+            return "ESC"
+        seq = os.read(fd, 2).decode("utf-8", errors="ignore")
+        return {
+            "[A": "UP",
+            "[B": "DOWN",
+            "[C": "RIGHT",
+            "[D": "LEFT",
+        }.get(seq, "ESC")
+    if ch in ("\r", "\n"):
+        return "ENTER"
+    if ch == "\t":
+        return "TAB"
+    if ch in ("\x7f", "\x08"):
+        return "BACKSPACE"
+    return ch
+
+
+def _adjust_preset_item(kind: str, key: str, delta: int) -> str:
+    active_id, cfg = get_active_preset()
+    if kind == "preset":
+        if delta == 0:
+            set_active_preset(key)
+            return f"Activated preset '{key}'"
+        return ""
+    if kind == "param":
+        if key == "margin_fraction":
+            cur = float(cfg.get(key, 0.80))
+            nxt = round(max(0.10, min(0.90, cur + delta * 0.05)), 2)
+            update_preset_field(active_id, key, nxt)
+            return f"margin_fraction -> {int(nxt * 100)}%"
+        if key == "cooldown_seconds":
+            cur = int(cfg.get(key, 900))
+            nxt = max(0, min(7200, cur + delta * 300))
+            update_preset_field(active_id, key, nxt)
+            return f"cooldown_seconds -> {nxt // 60}m"
+        if key == "cooldown_loss_only":
+            nxt = not bool(cfg.get(key, True))
+            update_preset_field(active_id, key, nxt)
+            return f"cooldown_loss_only -> {nxt}"
+        if key == "poll_seconds":
+            cur = int(cfg.get(key, 30))
+            nxt = max(10, min(120, cur + delta * 5))
+            update_preset_field(active_id, key, nxt)
+            return f"poll_seconds -> {nxt}s"
+    if kind == "strat":
+        strats = list(cfg.get("strategies") or [])
+        if key in strats:
+            if len(strats) > 1:
+                strats.remove(key)
+            else:
+                return "Keep at least 1 strategy enabled"
+        else:
+            strats.append(key)
+        ordered = [s for s in ALL_LIVE_STRATS if s in strats]
+        update_preset_field(active_id, "strategies", ordered)
+        return f"strategies -> {'+'.join(ordered)}"
+    return ""
+
+
+def main() -> None:
+    ensure_settings_file()
+    parser = argparse.ArgumentParser(description="Interactive TUI for privyn-trad")
+    parser.add_argument("--once", action="store_true", help="Render once and exit")
+    parser.add_argument("--list-presets", action="store_true", help="List available strategy presets")
+    parser.add_argument("--set-preset", type=str, default=None, help="Switch active strategy preset by ID")
+    parser.add_argument("--interval", type=float, default=2.0, help="Refresh interval in seconds")
+    args = parser.parse_args()
+
+    console = Console()
+
+    if args.list_presets:
+        console.print(build_presets_and_params_panel(0))
+        return
+
+    if args.set_preset:
+        try:
+            chosen = set_active_preset(args.set_preset)
+            console.print(
+                f"[bold green]Switched active preset to '{args.set_preset}'[/bold green] "
+                f"({chosen.get('name')})"
+            )
+        except KeyError as exc:
+            console.print(f"[bold red]{exc}[/bold red]")
+            sys.exit(1)
+        return
+
+    if args.once:
+        console.print(build_layout(active_tab=0))
+        return
+
+    active_tab = 0
+    cursor = 0
+    editing = False
+    edit_buf = ""
+    status_msg = ""
+    frame = 0
+
+    is_tty = sys.stdin.isatty()
+    old_settings = termios.tcgetattr(sys.stdin) if is_tty else None
+    try:
+        if is_tty:
+            tty.setcbreak(sys.stdin.fileno())
+        with Live(
+            build_layout(active_tab, cursor, editing, edit_buf, status_msg, frame),
+            console=console,
+            refresh_per_second=6,
+            screen=True,
+        ) as live:
+            last_refresh = time.monotonic()
+            last_anim = time.monotonic()
+            while True:
+                key = _read_key(0.15)
+                if key:
+                    if editing:
+                        if key == "ESC":
+                            editing = False
+                            edit_buf = ""
+                            status_msg = "Cancelled"
+                        elif key == "ENTER":
+                            field, _ = MCP_FIELDS[cursor]
+                            update_mcp_field(field, edit_buf.strip())
+                            editing = False
+                            status_msg = f"Saved MCP {field}"
+                        elif key == "BACKSPACE":
+                            edit_buf = edit_buf[:-1]
+                        elif len(key) == 1 and key.isprintable():
+                            edit_buf += key
+                    else:
+                        if key.lower() == "q":
+                            break
+                        elif key == "TAB":
+                            active_tab = (active_tab + 1) % len(TABS)
+                            cursor = 0
+                            status_msg = ""
+                        elif key in ("1", "2", "3", "4"):
+                            active_tab = int(key) - 1
+                            cursor = 0
+                            status_msg = ""
+                        elif active_tab in (0, 1):
+                            if key == "RIGHT":
+                                active_tab = (active_tab + 1) % len(TABS)
+                                cursor = 0
+                            elif key == "LEFT":
+                                active_tab = (active_tab - 1) % len(TABS)
+                                cursor = 0
+                        elif active_tab == 2:
+                            items = _preset_menu_items()
+                            if key == "UP":
+                                cursor = (cursor - 1) % len(items)
+                            elif key == "DOWN":
+                                cursor = (cursor + 1) % len(items)
+                            elif key == "ENTER":
+                                kind, k = items[cursor]
+                                status_msg = _adjust_preset_item(kind, k, 0)
+                            elif key == "LEFT":
+                                kind, k = items[cursor]
+                                status_msg = _adjust_preset_item(kind, k, -1)
+                            elif key == "RIGHT":
+                                kind, k = items[cursor]
+                                status_msg = _adjust_preset_item(kind, k, 1)
+                        elif active_tab == 3:
+                            if key == "UP":
+                                cursor = (cursor - 1) % len(MCP_FIELDS)
+                            elif key == "DOWN":
+                                cursor = (cursor + 1) % len(MCP_FIELDS)
+                            elif key == "ENTER":
+                                field, _ = MCP_FIELDS[cursor]
+                                edit_buf = str(get_mcp_config().get(field, ""))
+                                editing = True
+                                status_msg = ""
+
+                    live.update(build_layout(active_tab, cursor, editing, edit_buf, status_msg, frame))
+                    last_refresh = time.monotonic()
                     continue
 
-            if choice == "loop_paper":
-                client: Any = HyperliquidDirectClient(
-                    dry_run=True,
-                    paper_equity_usd=100.0,
-                    paper_db_path=Path(config.storage.paper_db_path),
-                )
-                loop_label = "Hyperliquid Local Paper $100 (DRY-RUN)"
-            else:
-                from autotrader.mcp_client import PrivynHttpMcpClient
-
-                exec_mcp = PrivynHttpMcpClient(
-                    dry_run=config.dry_run,
-                    request_delay_sec=config.screener.request_delay_sec,
-                )
-                client = HyperliquidDirectClient(
-                    dry_run=config.dry_run,
-                    execution_client=exec_mcp,
-                )
-                loop_label = f"Hyperliquid Data + Privyn Execution ({'DRY-RUN' if config.dry_run else 'LIVE'})"
-
-            console.print(
-                Panel(
-                    f"[bold cyan]Running Auto-Loop:[/] {loop_label}\n"
-                    f"Interval: [bold]{config.schedule_interval_minutes} min[/]  |  "
-                    f"Engine: [bold]{config.decision_mode.upper()}[/]  |  "
-                    f"Profile: [bold]{config.risk.profile.upper()}[/]\n"
-                    "[dim]Press Ctrl+C anytime to stop and return to the menu.[/]",
-                    border_style="cyan",
-                    box=box.ROUNDED,
-                )
-            )
-            try:
-                while True:
-                    # Reload config each cycle so external edits take effect immediately
-                    live_cfg = load_config(config_path)
-                    run_cycle(client, live_cfg, store, enable_telegram=True)
-                    console.print(
-                        f"[dim]Sleeping {live_cfg.schedule_interval_minutes}m... (Ctrl+C to return to menu)[/]"
-                    )
-                    time.sleep(max(60, live_cfg.schedule_interval_minutes * 60))
-            except KeyboardInterrupt:
-                console.print("\n[yellow]Auto-Loop stopped. Returning to menu...[/]")
-                time.sleep(0.8)
-            except Exception as exc:
-                console.print(Panel(str(exc), title="[red]Auto-Loop Error[/]", border_style="red"))
-                Prompt.ask(_tr(config, "press_enter"), default="")
-            continue
-
-        if choice == "s":
-            preset = arrow_select(
-                console,
-                "[bold yellow]⚡ เลือกโหมดการเทรดเร็ว[/]" if is_th else "[bold yellow]⚡ Select Quick Trading Mode[/]",
-                [
-                    ("conservative", "Conservative (เสี่ยงต่ำ) — 5 เหรียญหลัก | Max 5x | 20% margin"),
-                    ("balanced", "Balanced     (สมดุล)   — 10 เหรียญใหญ่ | Max 10x | 25% margin"),
-                    ("aggressive", "Aggressive   (เสี่ยงสูง) — ทั้งตลาด >=$5M | Max 40x | 88% margin"),
-                    ("cancel", "← ยกเลิก / Cancel"),
-                ],
-                default_value=config.risk.profile,
-                border_style="yellow",
-                hint=hint,
-            )
-            if preset in RISK_PRESETS:
-                config = apply_risk_preset(config, preset)
-                save_config(config, config_path)
-            continue
-
-        if choice == "l":
-            config.language = "en" if config.language == "th" else "th"
-            save_config(config, config_path)
-            continue
-
-        if choice == "1":
-            console.print("\n[bold cyan]Running 1 offline Mock Dry-Run cycle...[/]")
-            client = _build_mock_client(dry_run=True)
-            regime = RegimeSnapshot(score=55.0, zone="NEUTRAL", guidance="Mock demo", available=False)
-            summary = run_cycle(client, config, store, regime=regime, enable_telegram=False)
-            console.print(Panel(str(summary), title="[green]Mock Cycle Result[/]", border_style="green"))
-            Prompt.ask("\nPress Enter to continue", default="")
-
-        elif choice == "2":
-            console.print("\n[bold cyan]Fetching live markets directly from Hyperliquid Public API (Paper $100 Dry-Run)...[/]")
-            try:
-                client = HyperliquidDirectClient(
-                    dry_run=True,
-                    paper_equity_usd=100.0,
-                    paper_db_path=Path(config.storage.paper_db_path),
-                )
-                summary = run_cycle(client, config, store, enable_telegram=True)
-                console.print(Panel(str(summary), title="[green]Hyperliquid Live Dry-Run Result[/]", border_style="green"))
-            except Exception as exc:
-                console.print(Panel(str(exc), title="[red]Hyperliquid Error[/]", border_style="red"))
-            Prompt.ask("\nPress Enter to continue", default="")
-
-        elif choice == "3":
-            from autotrader.mcp_client import PrivynHttpMcpClient
-
-            console.print(
-                f"\n[bold cyan]Running 1 cycle: Hyperliquid Data + Privyn Execution (dry_run={config.dry_run})...[/]"
-            )
-            try:
-                exec_mcp = PrivynHttpMcpClient(
-                    dry_run=config.dry_run,
-                    request_delay_sec=config.screener.request_delay_sec,
-                )
-                client = HyperliquidDirectClient(
-                    dry_run=config.dry_run,
-                    execution_client=exec_mcp,
-                )
-                summary = run_cycle(client, config, store, enable_telegram=True)
-                console.print(Panel(str(summary), title="[green]Cycle Result[/]", border_style="green"))
-            except Exception as exc:
-                console.print(Panel(str(exc), title="[red]Execution Error[/]", border_style="red"))
-            Prompt.ask("\nPress Enter to continue", default="")
-
-        elif choice == "4":
-            console.print()
-            render_privyn_pnl(console)
-            render_paper_pnl(console, PaperPortfolio(db_path=Path(config.storage.paper_db_path)))
-            render_recent_decisions(console, store, limit=15, config=config)
-            Prompt.ask(_tr(config, "press_enter"), default="")
-
-        elif choice == "5":
-            config = edit_settings_menu(console, config, config_path)
-
-        elif choice == "6":
-            edit_env_menu(console, env_path)
-            Prompt.ask("\nPress Enter to continue", default="")
-
-        elif choice == "7":
-            ok = send_telegram("Privyn Auto-Trader TUI: Test alert OK!")
-            if ok:
-                console.print("[bold green]Telegram test alert sent![/]")
-            else:
-                console.print("[bold red]Failed to send Telegram alert. Check TELEGRAM_BOT_TOKEN in .env.[/]")
-            Prompt.ask("\nPress Enter to continue", default="")
-
-        elif choice == "8":
-            from autotrader.backtest import main as backtest_main
-
-            console.print()
-            backtest_main(["--coins", "BTC,ETH,SOL,HYPE,DOGE", "--interval", "1h", "--days", "60"])
-            Prompt.ask("\nPress Enter to continue", default="")
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Privyn Hybrid Auto-Trader Interactive TUI")
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config.yaml")
-    parser.add_argument("--env", default=str(DEFAULT_ENV_PATH), help="Path to .env")
-    parser.add_argument("--snapshot", action="store_true", help="Render dashboard snapshot once and exit")
-    args = parser.parse_args(argv)
-    return run_tui(Path(args.config), Path(args.env), snapshot=args.snapshot)
+                now = time.monotonic()
+                if active_tab == 0 and (now - last_anim >= 0.65):
+                    frame += 1
+                    last_anim = now
+                    live.update(build_layout(active_tab, cursor, editing, edit_buf, status_msg, frame))
+                elif now - last_refresh >= max(0.5, args.interval):
+                    live.update(build_layout(active_tab, cursor, editing, edit_buf, status_msg, frame))
+                    last_refresh = now
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if is_tty and old_settings is not None:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
